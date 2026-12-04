@@ -1,0 +1,20 @@
+# Secrets — never commit these
+.env
+.env.*
+!.env.example
+
+# Local data (the cold-storage directory, when kept inside the project)
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv
+venv
+.pytest_cache/
+.ruff_cache/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

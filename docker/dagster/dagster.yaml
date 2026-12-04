@@ -1,0 +1,7 @@
+# Dagster instance settings. Copied into DAGSTER_HOME when the container starts.
+concurrency:
+  runs:
+    # Each run holds one trading day in memory; two at a time keeps RAM in check.
+    max_concurrent_runs: 2
+telemetry:
+  enabled: false

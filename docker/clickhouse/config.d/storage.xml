@@ -1,0 +1,31 @@
+<!-- Two disks and one policy that uses them in order.
+     hot  = a Docker named volume, on whatever disk holds Docker's data (put it on an SSD).
+     cold = a bind mount of COLD_DIR from .env (point it at a cheaper, larger disk).
+     New parts land on hot; the table's TTL moves days older than a week to the cold volume. -->
+<clickhouse>
+    <storage_configuration>
+        <disks>
+            <hot>
+                <path>/var/lib/clickhouse-hot/</path>
+            </hot>
+            <cold>
+                <path>/var/lib/clickhouse-cold/</path>
+            </cold>
+        </disks>
+        <policies>
+            <tiered>
+                <volumes>
+                    <hot>
+                        <disk>hot</disk>
+                    </hot>
+                    <cold>
+                        <disk>cold</disk>
+                    </cold>
+                </volumes>
+                <!-- 0 turns off moving parts to cold just because hot is getting full:
+                     where a day lives is decided by its age (the TTL) alone. -->
+                <move_factor>0</move_factor>
+            </tiered>
+        </policies>
+    </storage_configuration>
+</clickhouse>

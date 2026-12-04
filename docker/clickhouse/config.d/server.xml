@@ -1,0 +1,12 @@
+<!-- Server settings for a single machine shared with other services. -->
+<clickhouse>
+    <!-- TTL compares trade_date with today's date in this time zone. It matches the
+         host, so "older than a week" means the same day here as for the owner. -->
+    <timezone>America/New_York</timezone>
+    <!-- Leave headroom below the container's memory limit. -->
+    <max_server_memory_usage_to_ram_ratio>0.8</max_server_memory_usage_to_ram_ratio>
+    <!-- Quieter logs: the default 'trace' level writes gigabytes. -->
+    <logger>
+        <level>information</level>
+    </logger>
+</clickhouse>

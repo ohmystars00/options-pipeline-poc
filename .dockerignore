@@ -1,0 +1,6 @@
+# Only docker/ and pipeline/ are copied into the image; keep everything else
+# (and above all .env) out of the build context.
+*
+!docker/
+!pipeline/
+**/__pycache__

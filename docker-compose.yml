@@ -1,0 +1,73 @@
+name: options-pipeline-poc
+
+services:
+  # One-shot: lets the ClickHouse user (uid 101 in the image) write to the hot
+  # volume and the cold directory on the HDD. Only the top directory changes owner.
+  clickhouse-init:
+    image: clickhouse/clickhouse-server:26.8.49.6
+    user: "0:0"
+    entrypoint: ["chown", "101:101", "/var/lib/clickhouse-hot", "/var/lib/clickhouse-cold"]
+    volumes:
+      - clickhouse-hot:/var/lib/clickhouse-hot
+      - ${COLD_DIR:-./data/cold}:/var/lib/clickhouse-cold
+    restart: "no"
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.8.49.6
+    depends_on:
+      clickhouse-init:
+        condition: service_completed_successfully
+    env_file: .env
+    environment:
+      TZ: America/New_York
+    ports:
+      - "127.0.0.1:8123:8123"
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - clickhouse-hot:/var/lib/clickhouse-hot
+      - ${COLD_DIR:-./data/cold}:/var/lib/clickhouse-cold
+      - ./docker/clickhouse/config.d/storage.xml:/etc/clickhouse-server/config.d/storage.xml:ro
+      - ./docker/clickhouse/config.d/server.xml:/etc/clickhouse-server/config.d/server.xml:ro
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    mem_limit: 8g
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8123/ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
+
+  dagster:
+    build:
+      context: .
+      dockerfile: docker/dagster/Dockerfile
+    image: options-pipeline-poc-dagster:local
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      TZ: America/New_York
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_PORT: "8123"
+    ports:
+      - "127.0.0.1:3300:3300"
+    volumes:
+      - dagster-home:/opt/dagster/home
+    mem_limit: 6g
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3300/server_info', timeout=5)"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+    restart: unless-stopped
+
+volumes:
+  clickhouse-data:
+  clickhouse-hot:
+  dagster-home:

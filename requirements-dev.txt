@@ -1,0 +1,7 @@
+# Host-side tools for running the tests and lint (the Dagster image has its own list).
+pytest==9.2.0
+numpy==2.5.5
+# Linter.
+ruff==0.16.7
+# The live-ClickHouse publish test drives the real pipeline code.
+clickhouse-connect==1.13.0
