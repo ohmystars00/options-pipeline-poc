@@ -74,8 +74,8 @@ market structure have something real to check:
 - Underlying prices follow a random walk from day to day, and within the day a path pinned to that
   day's close.
 - Each underlying has its own SVI volatility smile and dividend yield. Index ETFs carry the most
-  put skew (about 7-8 vol points at 30 days), large single stocks 3-4, and the most volatile names
-  1-2 with a call wing. At-the-money vol equals the day's level at every expiry.
+  put skew (about 7-8 vol points at 30 days, measured at a strike about 10% below the money),
+  large single stocks 3-4, and the most volatile names 1-2 with a call wing. At-the-money vol equals the day's level at every expiry.
 - Tests check the surface is free of static arbitrage: no butterfly arbitrage (Gatheral-Jacquier),
   no calendar arbitrage, and positive variance throughout.
 - Prices are Black-Scholes-Merton with the name's dividend yield, and bid/ask sit on the Penny
@@ -140,6 +140,62 @@ PASS  The latest trading day is loaded  — 2026-12-04 is loaded
 PASS  The nightly load and the failed-load alert are switched on  — Both are switched on
 ```
 
+## How close is the synthetic market to the real one
+
+On one day, 2026-12-01, the synthetic market's 16:00 New York snapshot was compared with the real
+US options market for all 20 underlyings the generator covers: 4 ETFs (SPY, QQQ, IWM, DIA) and 16
+single stocks.
+
+The real side uses Alpaca market data: daily option bars (each contract's last trade of the day,
+contracts with a volume of at least 10) and the underlying's daily close. The synthetic side uses
+the 16:00 mid from ClickHouse. Both sides go through the same code from price to implied vol:
+out-of-the-money contracts only, a $0.05 price floor, no-arbitrage bounds, and Black-Scholes-Merton
+inversion.
+
+For each underlying it measures the 30-day at-the-money (ATM) implied vol, the 30-day 25-delta risk
+reversal (25-delta put vol minus 25-delta call vol), put skew, and the ATM term structure.
+
+- **Direction is right everywhere.** Downside puts carry higher implied vol than upside calls on
+  all 20 underlyings, in both markets. The risk reversal sign agrees on 20 of 20, and so does the
+  put skew sign.
+- **Level ranking is close.** The Spearman rank correlation of 30-day ATM vol across the 20
+  underlyings is 0.89. The median absolute ATM gap is 5.3 vol points. On average the synthetic
+  market is 2.8 vol points lower.
+- **Skew is too gentle.** For most single stocks the real 25-delta risk reversal is about 3 to 6
+  vol points and the synthetic one about 0.1 to 2. For the index ETFs the real figure is about 4 to
+  7 and the synthetic one about 3 to 4. (A 25-delta strike sits much nearer the money than the
+  10%-below strike the generator section uses, so these figures are smaller than its 7-8.) The rank
+  correlation of risk reversal across underlyings is 0.28. Even if each real figure is allowed a
+  2-point overstatement, the synthetic market is still flatter on 11 of the 16 single stocks.
+- **Level is off on six underlyings by about 11 to 22 vol points.** Synthetic is lower for AMD,
+  AVGO, NVDA and UNH, and higher for PLTR and TSLA.
+- **Term structure differs.** Real ATM vol moves between near and far expiries. The synthetic one
+  is nearly level by design.
+
+What could tilt the result (listed in the results file under `method.known_biases`):
+
+- The real underlying close and the last trades are not simultaneous. This pushes real skew up,
+  measured as a 1 to 2 vol-point put/call step on SPY and QQQ.
+- American exercise slightly lifts long-dated real put vols.
+- Last trades are noisier than mids, so the gap on a single underlying can be noise.
+- The two sides use different strikes.
+- It is one day only.
+
+The generator gets the direction of the shape and the order from calm to volatile names right. It
+understates single-stock skew and the term structure. These are the next things to tune.
+
+To re-run it, bring the stack up with 2026-12-01 loaded, and put the keys of a free Alpaca account
+in `.env` as `ALPACA_API_KEY_ID` and `ALPACA_API_SECRET_KEY`. Then:
+
+```sh
+python -m analysis.real_vs_synthetic
+```
+
+It writes `analysis/results/<day>.json`, which holds derived numbers only; this run's file is
+`analysis/results/2026-12-01.json`. Raw Alpaca responses are cached in `analysis/cache/`, which is
+gitignored and never committed. The comparison's tests (`tests/test_real_vs_synthetic.py`) need no
+keys.
+
 ## Tests
 
 ```sh
@@ -194,7 +250,8 @@ for the build.
   generator's place; the staging, checks and storage stay the same.
 - Live streaming: a Redpanda (Kafka) feed is the planned next milestone.
 - Data-quality dashboards and a volatility-surface view.
-- A comparison of the synthetic surface against real market data.
+- A comparison of the synthetic surface against real market data on more than one day. The existing
+  comparison covers 2026-12-01 only and is run by hand.
 - Kubernetes, multiple machines, or cloud object storage.
 
 ## Layout
@@ -203,6 +260,7 @@ for the build.
 |---|---|
 | `pipeline/` | Dagster definitions, the quote generator, the ClickHouse schema, the publish step, the claims checks (`verify.py`), staging cleanup |
 | `tests/` | Unit, market-shape and live tests; `tests/acceptance/` holds the acceptance tests |
+| `analysis/` | The comparison of the synthetic market with real Alpaca option data (`python -m analysis.real_vs_synthetic`), its results in `analysis/results/`, and a gitignored cache of raw responses in `analysis/cache/` |
 | `docker/` | ClickHouse storage and server settings, the Dagster image and instance settings |
 | `docker-compose.yml` | The stack: ClickHouse, the Dagster webserver and daemon, Postgres, and a one-time step that sets disk permissions |
 | `.github/workflows/ci.yml` | Lint, format check and tests on every push and pull request |
