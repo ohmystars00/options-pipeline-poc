@@ -1,5 +1,7 @@
 # Options market-data pipeline: proof of concept
 
+[![CI](https://github.com/ohmystars00/options-pipeline-poc/actions/workflows/ci.yml/badge.svg)](https://github.com/ohmystars00/options-pipeline-poc/actions/workflows/ci.yml)
+
 A daily pipeline for US equity options quotes, built on **ClickHouse** and **Dagster**. It loads one
 trading day at a time, checks the day before anyone can see it, and moves older days to cheaper
 storage automatically. It runs on a single machine with Docker Compose.
@@ -25,15 +27,22 @@ and to much larger archives.
 - **Checked before it is published.** Each day loads into its own staging table first, and these
   checks run on staging:
   - at least 1,000,000 quotes
-  - every bid at most its ask, and no negative bid or ask
+  - every bid at most its ask
+  - no negative bid or ask
   - every price a finite number
   - no quote outside the no-arbitrage price bounds
   - calls and puts of the same strike agree with put-call parity
-  - calls get cheaper and puts dearer as the strike rises, and prices are convex across strikes
+  - calls get cheaper and puts dearer as the strike rises
+  - between neighbouring strikes, no price moves by more than the discounted strike gap (the
+    call-spread slope)
+  - prices are convex across strikes
   - every underlying present
+  - every row dated the day being loaded, and the day not empty
+  - no quote staged twice
+  - every underlying complete: every snapshot, expiry and contract present
   - at least 80% of the average size of the last 5 loaded days
 
-  Only if all of them pass does the day replace the live one in a single step (ClickHouse
+  Only if all 14 pass does the day replace the live one in a single step (ClickHouse
   `REPLACE PARTITION`). A failed day fails the run, records which check failed, and leaves the live
   table untouched.
 - **Reloads are safe.** Reloading a day replaces it whole, so the count never doubles. Two runs of
@@ -43,6 +52,13 @@ and to much larger archives.
   Each new run removes those, but never one that belongs to a run still in progress.
 - **Hot and cold storage.** New days land on fast storage (SSD). A ClickHouse TTL moves days older
   than a week to a second disk you choose (`COLD_DIR`), and queries see both transparently.
+- **Checks its own claims.** Seven read-only checks test what this README promises about the
+  stored data: every loaded day has at least 1,000,000 quotes, all synthetic; every loaded day is
+  a trading day; no quote is stored twice; days older than a week are on the cold disk and newer
+  days on the SSD; every stored day still passes the 14 load checks; the latest trading day is
+  loaded; and the nightly load and the failed-load alert are switched on. The `verify_claims` job
+  runs them every day at 06:00 New York time, and their results appear on the Checks tab of the
+  `stored_option_quotes` asset in Dagster. They never write, launch runs or change a schedule.
 
 ### How the synthetic quotes are made
 
@@ -56,8 +72,9 @@ market structure have something real to check:
   1-2 with a call wing. At-the-money vol equals the day's level at every expiry.
 - Tests check the surface is free of static arbitrage: no butterfly arbitrage (Gatheral-Jacquier),
   no calendar arbitrage, and positive variance throughout.
-- Prices are Black-Scholes-Merton with the name's dividend yield, and bid/ask sit on the US options tick grid ($0.05 above $3, $0.01 at or
-  below), with wider spreads for far out-of-the-money strikes.
+- Prices are Black-Scholes-Merton with the name's dividend yield, and bid/ask sit on the Penny
+  Interval Program tick grid: SPY, QQQ and IWM quote in $0.01 at every price; every other name in
+  $0.01 below $3.00 and $0.05 at $3.00 or higher. Far out-of-the-money strikes get wider spreads.
 - Every random draw is seeded from the date, so reloading a day reproduces it exactly.
 
 ## Quick start
@@ -65,14 +82,15 @@ market structure have something real to check:
 You need Docker with Compose.
 
 ```sh
-cp .env.example .env              # set a password; optionally set COLD_DIR
+cp .env.example .env              # set both passwords; optionally set COLD_DIR
 docker compose up -d --build
 ```
 
 Then:
 
 - **Dagster** at <http://localhost:3300>: open the `option_quotes` asset, pick some days and
-  materialize them, or launch a backfill.
+  materialize them, or launch a backfill. The daemon starts the runs and keeps both schedules
+  going.
 - **ClickHouse** at <http://localhost:8123/play> (user and password from `.env`). For example:
 
 ```sql
@@ -84,22 +102,56 @@ SELECT partition, disk_name, sum(rows) FROM system.parts
 WHERE table = 'option_quotes' AND active GROUP BY partition, disk_name ORDER BY partition;
 ```
 
-Both pages listen on localhost only. ClickHouse is capped at 8 GB of memory and Dagster at 6 GB in
-`docker-compose.yml`.
+Both pages listen on localhost only. Dagster runs as three containers: the webserver (the page),
+the daemon (schedules, the alert sensor, the run queue; every run executes here), and Postgres,
+which keeps the run, schedule and event history and publishes no port. `docker-compose.yml` caps
+memory at 8 GB for ClickHouse, 4 GB for the webserver, 6 GB for the daemon and 1 GB for Postgres.
+
+To check the claims from the command line:
+
+```sh
+docker compose exec dagster python -m pipeline.verify
+```
+
+It prints one PASS or FAIL line per claim and exits non-zero if any claim fails. Run on the host
+instead (`python -m pipeline.verify`, after the test setup below), it reads ClickHouse on
+localhost with the login from `.env`; the last claim, about the schedule and the alert, needs
+Dagster's records and is skipped there.
+
+## What a run looks like
+
+`docker compose exec -T dagster python -m pipeline.verify` on a stack with 13 loaded days:
+
+```text
+PASS  Every loaded day has at least 1,000,000 quotes, all synthetic  — 13 days. The smallest has 4,488,680 quotes, all synthetic
+PASS  Every loaded day is a day the stock market was open  — 13 days, all trading days
+PASS  No quote is stored twice  — 13 days, 58,352,840 quotes, each stored once
+PASS  Days older than a week are on the hard drive, newer days on the SSD  — 8 days on the hard drive, 5 on the SSD
+PASS  Every stored day passes the checks a day must pass to be loaded  — 13 days pass all 14 load checks
+PASS  The latest trading day is loaded  — 2026-12-04 is loaded
+PASS  The nightly load and the failed-load alert are switched on  — Both are switched on
+```
 
 ## Tests
 
 ```sh
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements-dev.txt
+ruff check . && ruff format --check .
 pytest
 ```
+
+The unit and market-shape tests run anywhere. The live tests need the stack up and a filled-in
+`.env`; without them each one is reported as skipped ("needs the running stack"), never as
+passed. A few tests read the stack's resolved configuration and need only the `docker` CLI. CI
+runs the lint, the format check and the tests on every push and pull request to `main`, with no
+stack, so there the live tests are skipped.
 
 The tests come in three groups:
 
 - **Unit tests** need nothing running: the generator, the market calendar, the SQL, the publish
-  checks (each one against deliberately planted bad quotes), the schedule, the alerts, and the
-  cleanup rules.
+  checks (each one against deliberately planted bad quotes), the claims checks, the schedule, the
+  alerts, and the cleanup rules.
 - **Market-shape tests** check that the data looks like an options market, working volatility back
   out of the quoted prices rather than trusting the stored column: puts priced above calls
   (skew), and spreads wider, as a share of price, far from the money. Deliberately broken data (a
@@ -141,7 +193,8 @@ for the build.
 
 | Path | Contents |
 |---|---|
-| `pipeline/` | Dagster definitions, the quote generator, the ClickHouse schema, the publish step, staging cleanup |
+| `pipeline/` | Dagster definitions, the quote generator, the ClickHouse schema, the publish step, the claims checks (`verify.py`), staging cleanup |
 | `tests/` | Unit, market-shape and live tests; `tests/acceptance/` holds the acceptance tests |
-| `docker/` | ClickHouse storage and server settings, the Dagster image |
-| `docker-compose.yml` | The stack: ClickHouse, Dagster, and a one-time step that sets disk permissions |
+| `docker/` | ClickHouse storage and server settings, the Dagster image and instance settings |
+| `docker-compose.yml` | The stack: ClickHouse, the Dagster webserver and daemon, Postgres, and a one-time step that sets disk permissions |
+| `.github/workflows/ci.yml` | Lint, format check and tests on every push and pull request |

@@ -15,6 +15,7 @@ from conftest import (
     materialized_days,
     partition_keys,
     recent_week,
+    today,
     wait_backfill,
 )
 
@@ -51,7 +52,7 @@ def test_every_day_is_green_after_the_backfill():
 
 
 def test_clickhouse_page_counts_millions_of_synthetic_rows_for_a_day():
-    loaded_days = ensure_loaded()
+    ensure_loaded()
     """Owner: "When I count quotes for a day on the ClickHouse page, I see millions of rows, all marked synthetic." """
     try:
         page = urllib.request.urlopen(CLICKHOUSE + "/play", timeout=30)
@@ -70,7 +71,7 @@ def test_clickhouse_page_counts_millions_of_synthetic_rows_for_a_day():
 
 
 def test_reloading_a_day_keeps_the_same_count():
-    loaded_days = ensure_loaded()
+    ensure_loaded()
     """Owner: "When I reload a day, the count stays the same (no duplicates)." """
     day = recent_week()[0]
     before = count_day(day)
@@ -109,11 +110,11 @@ def test_reloading_a_day_keeps_the_same_count():
 
 
 def test_days_older_than_a_week_are_on_hdd_and_recent_days_on_ssd():
-    loaded_days = ensure_loaded()
+    ensure_loaded()
     """Owner: "When I ask where each day is stored, days older than a week are on the hard drive and recent days are on the SSD." """
     import datetime as dt
 
-    cutoff = (dt.date.today() - dt.timedelta(days=7)).isoformat()
+    cutoff = (today() - dt.timedelta(days=7)).isoformat()
     deadline = time.time() + 15 * 60  # allow the automatic move to finish
     while True:
         rows = ch(

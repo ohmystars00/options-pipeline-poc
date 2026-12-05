@@ -1,5 +1,7 @@
 # Pinned versions for the Dagster image (Python 3.12).
 dagster==1.13.31
 dagster-webserver==1.13.31
+# Postgres instance storage; paired with dagster 1.13.31 (its wheel requires dagster==1.13.31).
+dagster-postgres==0.29.31
 clickhouse-connect==1.13.0
 numpy==2.5.5

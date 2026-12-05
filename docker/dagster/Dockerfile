@@ -9,9 +9,13 @@ RUN pip install --no-cache-dir -r /tmp/requirements.txt
 
 WORKDIR /opt/dagster/app
 COPY docker/dagster/workspace.yaml /opt/dagster/app/workspace.yaml
-COPY docker/dagster/dagster.yaml /opt/dagster/dagster.yaml
+# The instance settings sit in DAGSTER_HOME itself, so both containers read the
+# same file from the image; nothing is copied at start.
+COPY docker/dagster/dagster.yaml /opt/dagster/home/dagster.yaml
 COPY pipeline /opt/dagster/app/pipeline
 
 EXPOSE 3300
 
-CMD ["sh", "-c", "cp /opt/dagster/dagster.yaml \"$DAGSTER_HOME/dagster.yaml\" && exec dagster dev -h 0.0.0.0 -p 3300 -w /opt/dagster/app/workspace.yaml"]
+# The webserver. The daemon service in docker-compose.yml runs
+# `dagster-daemon run` from this same image.
+CMD ["dagster-webserver", "-h", "0.0.0.0", "-p", "3300", "-w", "/opt/dagster/app/workspace.yaml"]

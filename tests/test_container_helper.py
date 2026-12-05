@@ -1,5 +1,6 @@
 """The container helper reports a hung run as a failure, never as a skip."""
 
+import json
 import subprocess
 
 import container
@@ -95,3 +96,42 @@ def test_the_stop_script_only_matches_the_tagged_process():
     finally:
         tagged.kill()
         other.kill()
+
+
+def _fake_exec(hashes_by_service):
+    def fake(script, args, timeout, service="dagster"):
+        out = "HASHES " + json.dumps(hashes_by_service[service]) + "\n"
+        return subprocess.CompletedProcess([], 0, out, "")
+
+    return fake
+
+
+def _tree_hashes():
+    import hashlib
+    import os
+
+    d = os.path.join(container.ROOT, "pipeline")
+    return {
+        n: hashlib.sha256(open(os.path.join(d, n), "rb").read()).hexdigest()
+        for n in os.listdir(d)
+        if n.endswith(".py")
+    }
+
+
+def test_a_daemon_on_older_code_than_the_tree_is_refused(monkeypatch):
+    mine = _tree_hashes()
+    old = dict(mine, **{min(mine): "0" * 64})
+    monkeypatch.setattr(
+        container, "_exec", _fake_exec({"dagster": mine, "dagster-daemon": old})
+    )
+    with pytest.raises(AssertionError, match="dagster-daemon.*differs") as e:
+        container.assert_container_runs_this_tree()
+    assert "docker compose up -d --build dagster dagster-daemon" in str(e.value)
+
+
+def test_both_containers_on_the_tree_pass(monkeypatch):
+    mine = _tree_hashes()
+    monkeypatch.setattr(
+        container, "_exec", _fake_exec({"dagster": mine, "dagster-daemon": mine})
+    )
+    container.assert_container_runs_this_tree()

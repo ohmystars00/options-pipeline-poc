@@ -9,6 +9,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -16,6 +17,23 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 DAGSTER = "http://localhost:3300"
 CLICKHOUSE = "http://localhost:8123"
 TIMEOUT = 20 * 60
+NEW_YORK = ZoneInfo("America/New_York")
+
+
+@pytest.fixture(autouse=True)
+def _needs_the_stack():
+    """A clone with no .env (GitHub's runner, a fresh checkout) has no stack to
+    test: skip, never pass. Where .env exists, a stack that is down still fails."""
+    if not os.path.exists(os.path.join(ROOT, ".env")):
+        pytest.skip(
+            "SKIPPED, NOT PASSED: needs the running stack: docker compose up -d "
+            "(no .env file)"
+        )
+
+
+def today():
+    """Today's date in New York, the market's timezone (as pipeline/ reckons it)."""
+    return dt.datetime.now(NEW_YORK).date()
 
 
 def _env():
@@ -26,11 +44,12 @@ def _env():
             "(CLICKHOUSE_USER / CLICKHOUSE_PASSWORD) is unknown."
         )
     out = {}
-    for line in open(path):
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            k, v = line.split("=", 1)
-            out[k.strip()] = v.strip().strip('"').strip("'")
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip().strip('"').strip("'")
     for k in ("CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD"):
         if k not in out:
             pytest.fail(f".env does not define {k}.")
@@ -136,7 +155,7 @@ def is_trading_day(d):
 
 def weekdays_back(n_after_skip=0):
     """Completed trading days, newest first: weekdays that are not market holidays."""
-    d = dt.date.today() - dt.timedelta(days=1)
+    d = today() - dt.timedelta(days=1)
     out = []
     while True:
         if is_trading_day(d):
@@ -153,7 +172,7 @@ def recent_week():
 
 def old_day():
     """A trading day more than 7 days old (and not in the recent week)."""
-    cutoff = dt.date.today() - dt.timedelta(days=10)
+    cutoff = today() - dt.timedelta(days=10)
     return next(d for d in weekdays_back() if d <= cutoff).isoformat()
 
 

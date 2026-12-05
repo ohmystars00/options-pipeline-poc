@@ -1,7 +1,57 @@
-# Dagster instance settings. Copied into DAGSTER_HOME when the container starts.
+# Dagster instance settings, shared by the webserver and the daemon container.
+# Baked into DAGSTER_HOME in the image (docker/dagster/Dockerfile).
+
+# Run, event-log and schedule history live in Postgres, so the webserver and the
+# daemon (separate containers) see the same instance. Credentials come from .env.
+storage:
+  postgres:
+    postgres_db:
+      hostname: postgres
+      port: 5432
+      username:
+        env: DAGSTER_PG_USER
+      password:
+        env: DAGSTER_PG_PASSWORD
+      db_name:
+        env: DAGSTER_PG_DB
+
+# Run logs (stdout/stderr) and other files: on a volume both containers mount, so
+# the webserver can show the logs of a run that executed in the daemon container.
+local_artifact_storage:
+  module: dagster._core.storage.root
+  class: LocalArtifactStorage
+  config:
+    base_dir: /opt/dagster/storage
+compute_logs:
+  module: dagster._core.storage.local_compute_log_manager
+  class: LocalComputeLogManager
+  config:
+    base_dir: /opt/dagster/storage/compute_logs
+
+# Runs wait in a queue the daemon drains, and start as processes in the daemon
+# container. No DockerRunLauncher: it needs the host's Docker socket mounted.
+run_coordinator:
+  module: dagster._core.run_coordinator
+  class: QueuedRunCoordinator
+run_launcher:
+  module: dagster._core.launcher
+  class: DefaultRunLauncher
+
 concurrency:
   runs:
     # Each run holds one trading day in memory; two at a time keeps RAM in check.
     max_concurrent_runs: 2
+
+# DefaultRunLauncher cannot tell whether a run's process is still alive, so a
+# run whose process died (daemon container restarted or OOM-killed mid-load)
+# would stay STARTED forever, hold a run slot and never alert. The one bound
+# that works without a worker-health check is a maximum runtime: past it the
+# daemon marks the run FAILED, which frees the slot and fires the failed-load
+# sensor. Longest real run so far: ~17 s; 900 s leaves a wide margin.
+run_monitoring:
+  enabled: true
+  max_runtime_seconds: 900
+  poll_interval_seconds: 30
+
 telemetry:
   enabled: false

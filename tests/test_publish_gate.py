@@ -6,6 +6,7 @@ import sys
 
 import numpy as np
 import pytest
+from container import skip_if_stack_absent, stack_env
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -20,14 +21,25 @@ ALL_NAMES = list(publish.EXPECTED_UNDERLYINGS)
 
 
 class FakeClient:
-    """Answers the gate's three queries: the row pass over staging, the strike
-    pass over staging, and the earlier days' row counts from the live table.
+    """Answers the gate's four queries: the row pass, the strike pass and the
+    completeness pass over staging, and the earlier days' row counts from the
+    live table.
 
     stats = [rows, crossed, negative, underlyings] as before; the rest default to
-    a clean day: every name present, no arbitrage, no earlier day."""
+    a clean day: every name present and whole, no arbitrage, every row on the
+    day, no copies, no earlier day. strikes = (parity, order, convexity, slope)."""
 
     def __init__(
-        self, stats, names=None, out=0, strikes=(0, 0, 0), recent=(0, 0), non_finite=0
+        self,
+        stats,
+        names=None,
+        out=0,
+        strikes=(0, 0, 0, 0),
+        recent=(0, 0),
+        non_finite=0,
+        off_day=0,
+        duplicates=0,
+        incomplete=(),
     ):
         self.answers = {
             "rows": [
@@ -35,8 +47,11 @@ class FakeClient:
                 ALL_NAMES if names is None else names,
                 out,
                 non_finite,
+                off_day,
+                duplicates,
             ],
             "strikes": list(strikes),
+            "complete": [list(incomplete)],
             "recent": list(recent),
         }
         self.commands = []
@@ -52,7 +67,9 @@ class FakeClient:
     def query(self, sql, parameters=None):
         self.queried.append(sql)
         self.parameters.append(parameters)
-        if "groupUniqArray" in sql:
+        if "since_open" in sql:
+            row = self.answers["complete"]
+        elif "groupUniqArray" in sql:
             row = self.answers["rows"]
         elif "parity" in sql:
             row = self.answers["strikes"]
@@ -85,7 +102,7 @@ def _assert_reads(client):
     table, and only days before the one being loaded."""
     staged = [q for q in client.queried if "market.stg_x" in q]
     live = [q for q in client.queried if "market.stg_x" not in q]
-    assert len(staged) == 2, client.queried
+    assert len(staged) == 3, client.queried
     assert len(live) == 1 and f"FROM {schema.TABLE}" in live[0], live
     assert {"d": DAY} in client.parameters
 
@@ -119,6 +136,10 @@ def _stats(**over):
         "parity_breaks": 0,
         "order_breaks": 0,
         "convexity_breaks": 0,
+        "slope_breaks": 0,
+        "off_day": 0,
+        "duplicates": 0,
+        "incomplete": (),
         "recent_days": 0,
         "recent_rows": 0,
     }
@@ -155,24 +176,9 @@ def test_failed_insert_publishes_nothing_and_drops_staging():
 
 # ---- against the running ClickHouse -------------------------------------
 
-ENV_PATH = os.path.join(os.path.dirname(__file__), "..", ".env")
-
 
 def _live_client():
-    if not os.path.exists(ENV_PATH):
-        pytest.skip(
-            "SKIPPED, NOT PASSED: no .env file, so the ClickHouse login is unknown"
-        )
-    env = {}
-    for line in open(ENV_PATH).read().splitlines():  # noqa: SIM115
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            k, v = line.split("=", 1)
-            env[k.strip()] = v.strip().strip("\"'")
-    if "CLICKHOUSE_USER" not in env or "CLICKHOUSE_PASSWORD" not in env:
-        pytest.skip(
-            "SKIPPED, NOT PASSED: .env lacks CLICKHOUSE_USER / CLICKHOUSE_PASSWORD"
-        )
+    env = stack_env()
     import clickhouse_connect
 
     try:
@@ -184,10 +190,8 @@ def _live_client():
             settings={"async_insert": 0},
             send_receive_timeout=600,
         )
-    except Exception as ex:  # noqa: BLE001 - any connection failure means "not reachable"
-        pytest.skip(
-            f"SKIPPED, NOT PASSED: ClickHouse at localhost:8123 not reachable ({type(ex).__name__})"
-        )
+    except Exception as ex:  # noqa: BLE001 - sorted by skip_if_stack_absent
+        skip_if_stack_absent(ex, "ClickHouse at localhost:8123")
 
 
 LIVE_COLUMNS = (

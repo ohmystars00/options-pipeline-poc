@@ -1,0 +1,15 @@
+# Lint and format settings for ruff. The pytest settings are not kept here.
+[tool.ruff]
+target-version = "py312"
+line-length = 88
+
+[tool.ruff.lint]
+# No `select`: the rule set is ruff 0.16's own default (413 rules), which the
+# code satisfies today. ruff is pinned in requirements-dev.txt, so the set only
+# moves when that pin is moved by hand. ruff 0.17 drops the DTZ date rules from
+# its default; select them here before upgrading.
+#
+# UP017 (`datetime.UTC` for `datetime.timezone.utc`) only fires once the target
+# is 3.11+. Both spellings are the same object; changing pipeline/ to satisfy it
+# would also force a rebuild of the Dagster images for no change in behaviour.
+ignore = ["UP017"]

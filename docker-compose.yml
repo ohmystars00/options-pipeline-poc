@@ -41,6 +41,27 @@ services:
       start_period: 20s
     restart: unless-stopped
 
+  # Dagster's instance storage: run, event-log and schedule history. Reached only
+  # by the two Dagster services on the stack's network; no port is published.
+  postgres:
+    image: postgres:17.12
+    environment:
+      POSTGRES_USER: ${DAGSTER_PG_USER:?set DAGSTER_PG_USER in .env}
+      POSTGRES_PASSWORD: ${DAGSTER_PG_PASSWORD:?set DAGSTER_PG_PASSWORD in .env}
+      POSTGRES_DB: ${DAGSTER_PG_DB:?set DAGSTER_PG_DB in .env}
+    volumes:
+      - dagster-postgres:/var/lib/postgresql/data
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
+
+  # The Dagster webserver: the page and GraphQL. Launching a load here only
+  # queues it; the daemon starts it.
   dagster:
     build:
       context: .
@@ -48,6 +69,8 @@ services:
     image: options-pipeline-poc-dagster:local
     depends_on:
       clickhouse:
+        condition: service_healthy
+      postgres:
         condition: service_healthy
     env_file: .env
     environment:
@@ -57,8 +80,10 @@ services:
     ports:
       - "127.0.0.1:3300:3300"
     volumes:
-      - dagster-home:/opt/dagster/home
-    mem_limit: 6g
+      - dagster-storage:/opt/dagster/storage
+    # The page needs little; the container tests also run scripts here that
+    # build a trading day in memory.
+    mem_limit: 4g
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3300/server_info', timeout=5)"]
       interval: 15s
@@ -67,7 +92,40 @@ services:
       start_period: 60s
     restart: unless-stopped
 
+  # The Dagster daemon: schedules, sensors, the run queue and run monitoring.
+  # Every run executes here as a process, so this container gets the memory
+  # (up to two runs at a time, each holding a trading day).
+  dagster-daemon:
+    # Same build as the webserver: a fresh `up` builds the image rather than
+    # trying to pull it from a registry.
+    build:
+      context: .
+      dockerfile: docker/dagster/Dockerfile
+    image: options-pipeline-poc-dagster:local
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    command: ["dagster-daemon", "run", "-w", "/opt/dagster/app/workspace.yaml"]
+    env_file: .env
+    environment:
+      TZ: America/New_York
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_PORT: "8123"
+    volumes:
+      - dagster-storage:/opt/dagster/storage
+    mem_limit: 6g
+    healthcheck:
+      test: ["CMD", "dagster-daemon", "liveness-check"]
+      interval: 30s
+      timeout: 20s
+      retries: 10
+      start_period: 90s
+    restart: unless-stopped
+
 volumes:
   clickhouse-data:
   clickhouse-hot:
-  dagster-home:
+  dagster-postgres:
+  dagster-storage:

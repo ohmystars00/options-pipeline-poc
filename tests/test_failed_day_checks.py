@@ -12,7 +12,6 @@ FAILED on the Dagster page for good. The test asserts that page is unchanged.
 
 import datetime as dt
 import json
-import os
 import sys
 import urllib.error
 import urllib.parse
@@ -20,10 +19,19 @@ import urllib.request
 from zoneinfo import ZoneInfo
 
 import pytest
-from container import NOT_PASSED, ROOT, run_in_container
+from container import (
+    NOT_PASSED,
+    ROOT,
+    run_in_container,
+    skip_if_stack_absent,
+    stack_env,
+)
 
 sys.path.insert(0, ROOT)
 
+from test_publish_gate import _stats
+
+from pipeline import publish
 from pipeline.market_calendar import is_trading_day
 
 DAGSTER = "http://localhost:3300"
@@ -54,34 +62,14 @@ print("RESULT " + json.dumps({
 }))
 """
 
-CHECKS = {
-    "at_least_a_million_rows": False,  # the threshold is raised above any real day
-    "bid_not_above_ask": True,
-    "no_negative_prices": True,
-    "prices_are_finite_numbers": True,
-    "prices_within_no_arbitrage_bounds": True,
-    "put_call_parity_holds": True,
-    "prices_ordered_across_strikes": True,
-    "prices_convex_across_strikes": True,
-    "every_underlying_present": True,
-    # the day is a full generated day, so it is never short of earlier days
-    "day_size_near_recent_days": True,
-}
-
-
-def _env():
-    out = {}
-    with open(os.path.join(ROOT, ".env")) as f:
-        for line in f:
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                k, v = line.split("=", 1)
-                out[k.strip()] = v.strip().strip('"').strip("'")
-    return out
+# Every load check is recorded on the failed run, and only the row floor fails:
+# the threshold is raised above any real day, and the day is a full generated
+# day, so it passes every other check (it is never short of earlier days).
+CHECKS = {c.name: c.name != publish.CHECK_ROWS for c in _stats().checks}
 
 
 def _ch(sql):
-    e = _env()
+    e = stack_env()
     q = urllib.parse.urlencode(
         {"user": e["CLICKHOUSE_USER"], "password": e["CLICKHOUSE_PASSWORD"]}
     )
@@ -106,12 +94,12 @@ def _gql(query, variables=None):
 
 @pytest.fixture(scope="module")
 def stack():
+    stack_env()
     try:
-        _env()
         _ch("SELECT 1")
         _gql("{ version }")
-    except (OSError, KeyError) as ex:
-        pytest.skip(f"{NOT_PASSED}the stack is not reachable ({type(ex).__name__}).")
+    except OSError as ex:
+        skip_if_stack_absent(ex, "ClickHouse or Dagster")
 
 
 def _unloaded_old_day():

@@ -55,13 +55,52 @@ def test_bid_never_above_ask_and_nothing_negative(day):
     assert (day["implied_vol"] > 0).all()
 
 
+PENNY_NAMES = ("SPY", "QQQ", "IWM")
+
+
 def test_prices_sit_on_the_tick_grid(day):
+    penny = np.isin(day["underlying"], PENNY_NAMES)
     for side in ("bid", "ask"):
         cents = np.round(day[side] * 100)
         assert np.allclose(day[side] * 100, cents, atol=1e-6), side
         assert (day[side] == cents / 100).all(), side  # stored exactly as 2 decimals
-        assert (cents[cents > 300] % 5 == 0).all(), side
+        # every other name: a nickel at $3.00 or higher
+        assert (cents[~penny & (cents >= 300)] % 5 == 0).all(), side
     assert (day["ask"] >= 0.01).all()
+
+
+@pytest.mark.parametrize("name", PENNY_NAMES)
+def test_spy_qqq_and_iwm_quote_in_pennies_above_three_dollars(day, name):
+    # Penny Interval Program: $0.01 at every price for these three
+    m = day["underlying"] == name
+    for side in ("bid", "ask"):
+        cents = np.round(day[side][m] * 100)
+        above = cents[cents > 300]
+        assert len(above) > 1000, (name, side)
+        assert (above % 5 != 0).mean() > 0.5, (name, side)  # mostly off the nickel grid
+    price = np.array([3.0, 3.01, 25.0, 599.99])
+    assert (g._tick(price, name) == 0.01).all()
+
+
+def test_other_names_quote_in_nickels_from_exactly_three_dollars():
+    price = np.array([2.99, 2.999999, 3.0, 3.01, 250.0])
+    assert g._tick(price, "AAPL").tolist() == [0.01, 0.01, 0.05, 0.05, 0.05]
+    assert set(PENNY_NAMES) == g.PENNY_AT_EVERY_PRICE
+    # floored as quote() floors a bid: exactly $3.00 stays $3.00, just under it
+    # goes to the cent below, not to $2.95
+    raw = np.array([3.0, 2.999, 3.049, 2.951])
+    tick = g._tick(raw, "AAPL")
+    assert np.round(np.floor(raw / tick) * tick, 2).tolist() == [3.0, 2.99, 3.0, 2.95]
+
+
+def test_a_nickel_name_has_no_off_grid_price_from_three_dollars_on(day):
+    # the boundary itself: $3.00 and above are on the nickel grid for AAPL, and
+    # prices just below $3.00 are on the cent grid (some off the nickel grid)
+    m = day["underlying"] == "AAPL"
+    cents = np.round(np.concatenate([day["bid"][m], day["ask"][m]]) * 100)
+    assert (cents[cents >= 300] % 5 == 0).all()
+    below = cents[(cents < 300) & (cents >= 200)]
+    assert len(below) > 0 and (below % 5 != 0).any()
 
 
 def _bs_reference(s, k, t, v, call, r=0.045, q=0.0):

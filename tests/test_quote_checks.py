@@ -5,13 +5,16 @@ check's SQL on the running ClickHouse, on test-owned tables only (names that the
 leftover-staging sweep never matches), and drop exactly what they created:
 - a full generated day passes every check;
 - each kind of planted violation is caught by its own check;
-- on seeded random damage, the SQL's counts equal an independent numpy count.
+- on seeded random damage, the SQL's counts equal an independent numpy count;
+- a day with a row on another date, no rows, a quote twice, or a hole in it
+  (snapshots, a strike, an expiry, a side) fails, by its own check only.
 Nothing here writes to market.option_quotes.
 """
 
 import ast
 import datetime as dt
 import itertools
+import math
 import os
 import random
 import sys
@@ -35,6 +38,7 @@ NEW_CHECKS = {
     "parity_breaks": publish.CHECK_PARITY,
     "order_breaks": publish.CHECK_STRIKE_ORDER,
     "convexity_breaks": publish.CHECK_CONVEXITY,
+    "slope_breaks": publish.CHECK_SLOPE,
 }
 
 
@@ -59,7 +63,7 @@ def test_each_arbitrage_count_fails_only_its_own_check(field):
 
 @pytest.mark.parametrize("field", list(NEW_CHECKS))
 def test_an_arbitrage_violation_is_not_published(field):
-    order = ["parity_breaks", "order_breaks", "convexity_breaks"]
+    order = ["parity_breaks", "order_breaks", "convexity_breaks", "slope_breaks"]
     strikes = [1 if f == field else 0 for f in order]
     out = 1 if field == "out_of_bounds" else 0
     client = FakeClient([2_000_000, 0, 0, 20], out=out, strikes=strikes)
@@ -157,11 +161,11 @@ def test_every_check_has_one_dagster_spec_with_a_description():
 
 
 def test_dividend_yields_reach_the_sql_from_the_generator(monkeypatch):
-    sql = publish.rows_sql("market.stg_x")
+    sql = publish.rows_sql("market.stg_x", DAY)
     for name, *_ in g.UNDERLYINGS:
         assert f"'{name}'" in sql
     monkeypatch.setitem(g.DIVIDEND_YIELDS, "SPY", 0.123456)
-    assert "0.123456" in publish.rows_sql("market.stg_x")
+    assert "0.123456" in publish.rows_sql("market.stg_x", DAY)
     assert "0.123456" in publish.strikes_sql("market.stg_x")
 
 
@@ -175,8 +179,9 @@ def _years(cols):
 
 
 def reference_counts(cols):
-    """(out_of_bounds, parity_breaks, order_breaks, convexity_breaks) by the
-    textbook rules, written out row by row and group by group."""
+    """(out_of_bounds, parity_breaks, order_breaks, convexity_breaks,
+    slope_breaks) by the textbook rules, written out row by row and group by
+    group."""
     t = _years(cols)
     q = np.array([g.dividend_yield(n) for n in cols["underlying"]])
     dq = np.exp(-q * t)
@@ -210,6 +215,7 @@ def reference_counts(cols):
                 sides.setdefault((*key[:3], side), {})[key[3]] = (
                     max(bid[i] for i in idx),
                     min(ask[i] for i in idx),
+                    t[idx[0]],
                 )
         if c and p:
             i0 = rows[0]
@@ -219,17 +225,20 @@ def reference_counts(cols):
             below = lo > s.min() * dq[i0] - disc[i0] + tol[i0]
             above = hi < s.max() * dq[i0] - disc[i0] - tol[i0]
             parity += below or above
-    order = convex = 0
+    order = convex = slope = 0
     slack = publish.FLOAT_SLACK
     for (*_, side), quotes in sides.items():
         ks = sorted(quotes)
         for k1, k2 in itertools.pairwise(ks):
-            (b1, a1), (b2, a2) = quotes[k1], quotes[k2]
+            (b1, a1, years), (b2, a2, _) = quotes[k1], quotes[k2]
             order += (b2 > a1 + slack) if side == "C" else (b1 > a2 + slack)
+            # a vertical spread pays at most K2 - K1 at expiry
+            gap = (k2 - k1) * math.exp(-g.RATE * years)
+            slope += (b1 - a2 > gap + slack) if side == "C" else (b2 - a1 > gap + slack)
         for k1, k2, k3 in zip(ks, ks[1:], ks[2:]):
             if abs((k3 - k2) - (k2 - k1)) <= publish.STRIKE_SLACK:
                 convex += quotes[k1][1] - 2 * quotes[k2][0] + quotes[k3][1] < -slack
-    return int(out.sum()), parity, int(order), int(convex)
+    return int(out.sum()), parity, int(order), int(convex), int(slope)
 
 
 # ---- against the running ClickHouse -----------------------------------------
@@ -309,6 +318,7 @@ def _counts(stats):
         stats.parity_breaks,
         stats.order_breaks,
         stats.convexity_breaks,
+        stats.slope_breaks,
     )
 
 
@@ -320,13 +330,13 @@ def test_live_a_full_generated_day_passes_every_check(ch):
     ch.client.command(schema.drop_staging(table))
     assert stats.rows == 4_488_680
     assert [c.name for c in stats.checks if not c.passed] == []
-    assert _counts(stats) == (0, 0, 0, 0)
+    assert _counts(stats) == (0, 0, 0, 0, 0)
 
 
 def test_live_the_small_day_is_clean_both_ways(ch, small_day):
-    assert reference_counts(small_day) == (0, 0, 0, 0)
+    assert reference_counts(small_day) == (0, 0, 0, 0, 0)
     stats = _measure(ch, small_day)
-    assert _counts(stats) == (0, 0, 0, 0)
+    assert _counts(stats) == (0, 0, 0, 0, 0)
     assert stats.missing == []
 
 
@@ -434,8 +444,13 @@ def test_live_a_planted_violation_is_caught_by_its_check(ch, small_day, plant):
     name = list(NEW_CHECKS.values())[target]
     assert name in _failed(stats)
     # Only arbitrage checks fail (a plant can imply another kind, which the
-    # count comparison covers), plus the row floor of a small day.
-    assert _failed(stats) <= {publish.CHECK_ROWS, *NEW_CHECKS.values()}
+    # count comparison covers), plus the row floor and the completeness of a
+    # day of three snapshots.
+    assert _failed(stats) <= {
+        publish.CHECK_ROWS,
+        publish.CHECK_COMPLETE,
+        *NEW_CHECKS.values(),
+    }
 
 
 @pytest.mark.parametrize(
@@ -485,7 +500,7 @@ def test_live_a_day_missing_one_underlying_fails(ch, small_day):
     stats = _measure(ch, {c: v[keep] for c, v in small_day.items()})
     assert stats.missing == ["TSLA"]
     assert publish.CHECK_UNDERLYINGS in _failed(stats)
-    assert _counts(stats) == (0, 0, 0, 0)
+    assert _counts(stats) == (0, 0, 0, 0, 0)
 
 
 def test_live_dividend_yields_in_the_sql_match_the_generator(ch):

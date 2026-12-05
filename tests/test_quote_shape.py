@@ -18,6 +18,7 @@ import sys
 
 import numpy as np
 import pytest
+from container import skip_if_stack_absent, stack_env
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -202,9 +203,11 @@ def put_side_richer_failures(cols):
 
 
 def _max_tick(price):
-    # The tick is chosen from the unrounded price (0.05 above $3, else 0.01),
-    # which the rows do not hold; a stored price just under $3 may have been
-    # rounded on the 0.05 grid, so take the larger tick from $2.95 up.
+    # The largest tick a stored price can have been rounded on. The generator
+    # picks the tick from the unrounded price, which the rows do not hold:
+    # 0.05 at $3.00 or higher outside SPY, QQQ and IWM, else 0.01. Days loaded
+    # before that rule used 0.05 above $3 for every name, so a stored price just
+    # under $3 may sit on the 0.05 grid; 0.05 from $2.95 up bounds both.
     return np.where(price >= 2.95, 0.05, 0.01)
 
 
@@ -382,13 +385,14 @@ def test_mirrored_smile_fails_the_skew_check(monkeypatch):
 def _constant_relative_quote(share):
     """g.quote with the out-of-the-money widening taken out."""
 
-    def quote(price, otm_sd, rng):
+    def quote(price, otm_sd, rng, name):
         noise = rng.uniform(0.8, 1.2, size=price.shape)
         half = np.maximum(0.01, price * share * noise)
         raw_bid = np.maximum(price - half, 0.0)
         raw_ask = price + half
-        bid = np.round(np.floor(raw_bid / g._tick(raw_bid)) * g._tick(raw_bid), 2)
-        ask = np.round(np.ceil(raw_ask / g._tick(raw_ask)) * g._tick(raw_ask), 2)
+        bt, at = g._tick(raw_bid, name), g._tick(raw_ask, name)
+        bid = np.round(np.floor(raw_bid / bt) * bt, 2)
+        ask = np.round(np.ceil(raw_ask / at) * at, 2)
         return bid, ask
 
     return quote
@@ -412,25 +416,10 @@ def test_constant_relative_spread_keeps_the_skew(monkeypatch):
 
 # ---- the rows stored in ClickHouse -----------------------------------------
 
-ENV_PATH = os.path.join(os.path.dirname(__file__), "..", ".env")
-
 
 def _live_client():
     """Same login and skip rules as tests/test_publish_gate.py."""
-    if not os.path.exists(ENV_PATH):
-        pytest.skip(
-            "SKIPPED, NOT PASSED: no .env file, so the ClickHouse login is unknown"
-        )
-    env = {}
-    for line in open(ENV_PATH).read().splitlines():  # noqa: SIM115
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            key, v = line.split("=", 1)
-            env[key.strip()] = v.strip().strip("\"'")
-    if "CLICKHOUSE_USER" not in env or "CLICKHOUSE_PASSWORD" not in env:
-        pytest.skip(
-            "SKIPPED, NOT PASSED: .env lacks CLICKHOUSE_USER / CLICKHOUSE_PASSWORD"
-        )
+    env = stack_env()
     import clickhouse_connect
 
     try:
@@ -441,10 +430,8 @@ def _live_client():
             password=env["CLICKHOUSE_PASSWORD"],
             send_receive_timeout=600,
         )
-    except Exception as ex:  # noqa: BLE001 - any connection failure means "not reachable"
-        pytest.skip(
-            f"SKIPPED, NOT PASSED: ClickHouse at localhost:8123 not reachable ({type(ex).__name__})"
-        )
+    except Exception as ex:  # noqa: BLE001 - sorted by skip_if_stack_absent
+        skip_if_stack_absent(ex, "ClickHouse at localhost:8123")
 
 
 def _stored_first_snapshot(client):
@@ -512,5 +499,7 @@ def test_stored_day_is_judged_by_its_prices_not_its_implied_vol_column():
             q=g.dividend_yield(name),
         )
         rng = np.random.default_rng(1)
-        repriced["bid"][m], repriced["ask"][m] = g.quote(price, np.zeros(m.sum()), rng)
+        repriced["bid"][m], repriced["ask"][m] = g.quote(
+            price, np.zeros(m.sum()), rng, name
+        )
     _assert_skew_absent(repriced)

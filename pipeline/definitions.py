@@ -6,13 +6,17 @@ import os
 import clickhouse_connect
 from clickhouse_connect.driver.client import Client
 from dagster import (
+    AssetCheckExecutionContext,
     AssetCheckResult,
     AssetCheckSeverity,
     AssetCheckSpec,
     AssetExecutionContext,
+    AssetSelection,
+    AssetSpec,
     Backoff,
     Config,
     ConfigurableResource,
+    DagsterInstance,
     DagsterRunStatus,
     DefaultScheduleStatus,
     DefaultSensorStatus,
@@ -24,15 +28,17 @@ from dagster import (
     RetryPolicy,
     RunFailureSensorContext,
     RunsFilter,
+    ScheduleDefinition,
     TimeWindowPartitionsDefinition,
     asset,
     build_schedule_from_partitioned_job,
     define_asset_job,
+    multi_asset_check,
     run_failure_sensor,
 )
 from pydantic import Field
 
-from pipeline import alerts, market_calendar, publish, schema, sweep
+from pipeline import alerts, market_calendar, publish, schema, sweep, verify
 from pipeline.generator import generate_day
 
 # Market holidays are excluded up to the end of this year. Dagster takes them as a
@@ -122,8 +128,19 @@ CHECK_DESCRIPTIONS = {
     publish.CHECK_BOUNDS: "No quote outside the no-arbitrage price bounds",
     publish.CHECK_PARITY: "Calls and puts of the same strike agree with put-call parity",
     publish.CHECK_STRIKE_ORDER: "Calls get cheaper and puts dearer as the strike rises",
+    publish.CHECK_SLOPE: (
+        "A call's bid at one strike, less its ask at the next strike up, is at "
+        "most the discounted gap between the two strikes; likewise a put's bid "
+        "less its ask at the next strike down"
+    ),
     publish.CHECK_CONVEXITY: "Prices are convex across equally spaced strikes",
     publish.CHECK_UNDERLYINGS: "Every underlying is in the day",
+    publish.CHECK_ON_DAY: "The day has quotes, and every quote is dated that day",
+    publish.CHECK_UNIQUE: "No quote appears twice",
+    publish.CHECK_COMPLETE: (
+        "Every underlying has a snapshot for every minute of the session, and "
+        "the same calls and puts at every strike of every expiry"
+    ),
     publish.CHECK_DAY_SIZE: (
         f"At least {publish.RECENT_SHARE[0] * 100 // publish.RECENT_SHARE[1]}% of the "
         f"average rows of the last {publish.RECENT_DAYS} loaded days"
@@ -230,14 +247,105 @@ def option_quotes(
     )
 
 
+# ---- the claims this project makes about its data (pipeline/verify.py) ------
+
+# The whole stored table, the thing the claims are about. Declared only: no job
+# materializes it. The claims are its checks rather than option_quotes', because
+# Dagster runs every check of an asset in any run that materializes it without
+# naming checks -- each run of a backfill does -- and claim 5 reads every stored
+# day, so a backfill of N days would read the table N times.
+stored_option_quotes = AssetSpec(
+    "stored_option_quotes",
+    deps=[option_quotes],
+    description="The whole stored quotes table, every loaded day together",
+)
+
+CLAIM_SPECS = [
+    AssetCheckSpec(
+        claim,
+        asset=stored_option_quotes.key,
+        description=(
+            f"{verify.TEXT[claim]['title']}. {verify.TEXT[claim]['description']}"
+        ),
+    )
+    for claim in verify.CLAIMS
+]
+
+# Dagster's name for this code location: the module workspace.yaml loads.
+CODE_LOCATION = __name__
+
+
+def switch_states(instance) -> dict[str, bool]:
+    """Whether each of verify.SWITCHES is on, from what the instance has stored
+    and the defaults in this file. Only reads."""
+    defaults = {
+        load_each_trading_day.name: load_each_trading_day.default_status
+        == DefaultScheduleStatus.RUNNING,
+        alert_on_failed_load.name: alert_on_failed_load.default_status
+        == DefaultSensorStatus.RUNNING,
+    }
+    if instance.schedule_storage is None:  # e.g. DagsterInstance.ephemeral()
+        raise verify.SwitchesUnknown("this Dagster instance keeps no schedule state")
+    stored: dict[str, list[str]] = {name: [] for name in defaults}
+    for state in instance.all_instigator_state():
+        location = state.origin.repository_origin.code_location_origin.location_name
+        if location == CODE_LOCATION and state.instigator_name in stored:
+            stored[state.instigator_name].append(state.status.value)
+    return {
+        name: verify.is_switched_on(defaults[name], stored[name]) for name in defaults
+    }
+
+
+def read_switches() -> dict[str, bool]:
+    """switch_states of the instance in DAGSTER_HOME (the owner's, in the container)."""
+    with DagsterInstance.get() as instance:
+        return switch_states(instance)
+
+
+# One op for all claims; can_subset lets the UI run any one of them alone. The
+# claims are not partitioned: each reads the whole table. They never raise: a
+# claim that errors is a failed check with the error in its detail, and the run
+# stays green.
+@multi_asset_check(
+    specs=CLAIM_SPECS,
+    can_subset=True,
+    name="verify_claims_checks",
+    description="Checks the claims made about the stored quotes",
+)
+def claim_checks(context: AssetCheckExecutionContext, clickhouse: ClickHouse):
+    wanted = {key.name for key in context.selected_asset_check_keys}
+    results = verify.run_claims(
+        clickhouse.client,
+        switches=lambda: switch_states(context.instance),
+        claims=wanted,
+        log=context.log.error,
+    )
+    for r in results:
+        context.log.info(r.line())
+        if verify.WHY_NOT_CHECKED in r.metadata:
+            context.log.info(f"{r.claim}: {r.metadata[verify.WHY_NOT_CHECKED]}")
+        yield AssetCheckResult(
+            asset_key=stored_option_quotes.key,
+            check_name=r.claim,
+            passed=r.passed,
+            severity=AssetCheckSeverity.ERROR
+            if r.status == "FAIL"
+            else AssetCheckSeverity.WARN,
+            description=r.detail,
+            metadata={"detail": MetadataValue.text(r.detail), **r.metadata},
+        )
+
+
 # partitions_def is redundant for the job itself and Dagster marks it deprecated
 # (removed in 2.0), but it is what makes the schedule below skip weekend ticks:
 # build_schedule_from_partitioned_job adds its should_execute for excluded days
 # only when the job's partitions are known up front. Without it the Sunday and
 # Monday ticks ask for Friday again, and only the run key stops a second run.
+# The claims are on stored_option_quotes, so the nightly load runs only the
+# load's own checks.
 load_option_quotes = define_asset_job(
     "load_option_quotes",
-    selection=[option_quotes],
+    selection=AssetSelection.assets(option_quotes),
     partitions_def=trading_days,
     description="Loads one trading day of options quotes",
 )
@@ -255,6 +363,24 @@ load_each_trading_day = build_schedule_from_partitioned_job(
         "Loads each trading day's quotes at 00:05 New York time, once the day is over"
     ),
     minute_of_hour=5,
+    default_status=DefaultScheduleStatus.RUNNING,
+)
+
+
+# Exactly the claims, nothing materialized; not partitioned.
+verify_claims = define_asset_job(
+    "verify_claims",
+    selection=AssetSelection.checks(*claim_checks.check_keys),
+    description="Checks every claim made about the stored quotes; reads only",
+)
+
+# Every day at 06:00 New York time, well after the 00:05 load has finished.
+verify_claims_each_morning = ScheduleDefinition(
+    name="verify_claims_each_morning",
+    job=verify_claims,
+    cron_schedule="0 6 * * *",
+    execution_timezone="America/New_York",
+    description="Checks every claim about the stored quotes at 06:00 New York time",
     default_status=DefaultScheduleStatus.RUNNING,
 )
 
@@ -303,6 +429,20 @@ def failure_alert(context: RunFailureSensorContext) -> alerts.Alert:
     )
 
 
+def loads_option_quotes(run) -> bool:
+    """False only for a run that certainly loads nothing: the verify_claims job,
+    or a run that selects no option_quotes and whose every selected check belongs
+    to stored_option_quotes (the claims), as the asset page records a check-only
+    launch. Anything else, including a run whose selection is empty or odd, is
+    taken for a load: a missed alert costs more than a needless one."""
+    if run.job_name == verify_claims.name:
+        return False
+    if option_quotes.key in (run.asset_selection or ()):
+        return True
+    checks = run.asset_check_selection
+    return not (checks and all(c.asset_key == stored_option_quotes.key for c in checks))
+
+
 def send_failure_alert(
     context: RunFailureSensorContext,
     client_factory,
@@ -313,6 +453,14 @@ def send_failure_alert(
     with no webhook so it never posts to the owner's channel."""
     if webhook_url is None:
         webhook_url = os.environ.get(alerts.WEBHOOK_ENV, "").strip()
+    if not loads_option_quotes(context.dagster_run):
+        # Claim checks load nothing: a failed-load alert for one would tell the
+        # owner a day of quotes failed to load when none was involved.
+        context.log.info(
+            f"Run {context.dagster_run.run_id} of {context.dagster_run.job_name} "
+            "failed; it loads no option quotes, so no alert."
+        )
+        return
     alert = failure_alert(context)
     alerts.raise_alert(client_factory, alert, webhook_url, context.log.error, table)
     context.log.info(f"Alert recorded for run {alert.run_id}: {alert.message}")
@@ -320,7 +468,8 @@ def send_failure_alert(
 
 # No monitored_jobs: every run in this code location, so a load launched from the
 # asset page or a backfill (Dagster's implicit asset job) alerts too, not only
-# the schedule's runs. Each failed run is handled once; an error here shows on
+# the schedule's runs. Runs that only check claims, which load nothing, are left
+# out (loads_option_quotes). Each failed run is handled once; an error here shows on
 # the sensor's tick and does not repeat.
 @run_failure_sensor(
     name="alert_on_failed_load",
@@ -335,9 +484,10 @@ def alert_on_failed_load(context: RunFailureSensorContext, clickhouse: ClickHous
 
 
 defs = Definitions(
-    assets=[option_quotes],
-    jobs=[load_option_quotes],
-    schedules=[load_each_trading_day],
+    assets=[option_quotes, stored_option_quotes],
+    asset_checks=[claim_checks],
+    jobs=[load_option_quotes, verify_claims],
+    schedules=[load_each_trading_day, verify_claims_each_morning],
     sensors=[alert_on_failed_load],
     resources={
         "clickhouse": ClickHouse(

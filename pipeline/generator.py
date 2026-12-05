@@ -8,7 +8,8 @@ Per underlying, per trading day:
 - the opening price continues from the previous weekday's close (a seeded daily
   log-return per weekday since EPOCH), and the intraday path is geometric
   Brownian motion pinned to that day's close with a Brownian bridge;
-- snapshots every minute 09:30-16:00 America/New_York (391), stored as UTC;
+- snapshots every minute 09:30-16:00 America/New_York (SNAPSHOT_MINUTES),
+  stored as UTC;
 - expiries: the next 4 weekly Fridays and the next 4 monthly third Fridays
   after the trade date, deduplicated; a Friday that is a market holiday
   expires on the trading day before it;
@@ -20,7 +21,8 @@ Per underlying, per trading day:
 - each name's own constant continuous dividend yield q, so the forward is
   F = S * exp((r - q) * T) and log-moneyness is ln(K/F);
 - Black-Scholes-Merton prices (r = 4.5%, yield q, European), and bid/ask around
-  them on a tick grid, wider for far out-of-the-money strikes.
+  them on the Penny Program tick grid (PENNY_AT_EVERY_PRICE), wider for far
+  out-of-the-money strikes.
 """
 
 import datetime as dt
@@ -301,15 +303,28 @@ def black_scholes(
     return np.where(is_call, call, put)
 
 
-def _tick(price: np.ndarray) -> np.ndarray:
-    """US options tick: 0.05 for a price above $3, 0.01 at or below."""
-    return np.where(price > 3.0, 0.05, 0.01)
+# Penny Interval Program (options listing plan, Section 3.1; SEC Release
+# 34-87681 and its approval 34-88532): QQQ, SPY and IWM options quote in $0.01
+# at every price; other classes in $0.01 below $3.00 and $0.05 at $3.00 or
+# higher.
+PENNY_AT_EVERY_PRICE = frozenset({"SPY", "QQQ", "IWM"})
+NICKEL_FROM = 3.0
+
+
+def _tick(price: np.ndarray, name: str) -> np.ndarray:
+    """Minimum quoting increment of underlying `name`'s options at each price:
+    0.01 at every price for SPY, QQQ and IWM; for every other name 0.01 below
+    $3.00 and 0.05 at $3.00 or higher."""
+    if name in PENNY_AT_EVERY_PRICE:
+        return np.full(np.shape(price), 0.01)
+    return np.where(price >= NICKEL_FROM, 0.05, 0.01)
 
 
 def quote(
-    price: np.ndarray, otm_sd: np.ndarray, rng: np.random.Generator
+    price: np.ndarray, otm_sd: np.ndarray, rng: np.random.Generator, name: str
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Bid and ask around a model price on the tick grid; never negative, bid <= ask.
+    """Bid and ask around a model price on `name`'s tick grid; never negative,
+    bid <= ask.
 
     otm_sd is how far out of the money the option is, in standard deviations
     (0 when in the money); the spread widens with it.
@@ -318,9 +333,10 @@ def quote(
     half = np.maximum(0.01, price * (0.005 + 0.02 * np.minimum(otm_sd, 5.0)) * noise)
     raw_bid = np.maximum(price - half, 0.0)
     raw_ask = price + half
+    bid_tick, ask_tick = _tick(raw_bid, name), _tick(raw_ask, name)
     # Rounding to 2 decimals after floor/ceil removes binary noise (0.30000000000000004).
-    bid = np.round(np.floor(raw_bid / _tick(raw_bid)) * _tick(raw_bid), 2)
-    ask = np.round(np.ceil(raw_ask / _tick(raw_ask)) * _tick(raw_ask), 2)
+    bid = np.round(np.floor(raw_bid / bid_tick) * bid_tick, 2)
+    ask = np.round(np.ceil(raw_ask / ask_tick) * ask_tick, 2)
     return bid, ask
 
 
@@ -416,7 +432,7 @@ def generate_underlying(trade_date: dt.date, index: int) -> dict[str, np.ndarray
 
     sd = np.sqrt(w)
     otm_sd = np.where(is_call, np.maximum(k, 0.0), np.maximum(-k, 0.0)) / sd
-    bid, ask = quote(price, otm_sd, rng)
+    bid, ask = quote(price, otm_sd, rng, name)
 
     return {
         "trade_date": np.full(n, trade_date, dtype="datetime64[D]"),

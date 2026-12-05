@@ -180,7 +180,8 @@ def stats(ok):
         rows=4_000_000 if ok else 5, crossed=0, negative=0, non_finite=0,
         underlyings=len(publish.EXPECTED_UNDERLYINGS),
         present=publish.EXPECTED_UNDERLYINGS, out_of_bounds=0, parity_breaks=0,
-        order_breaks=0, convexity_breaks=0, recent_days=0, recent_rows=0)
+        order_breaks=0, convexity_breaks=0, slope_breaks=0, off_day=0,
+        duplicates=0, incomplete=(), recent_days=0, recent_rows=0)
 
 def fake_stage_check_publish(client, day, staging, batches, log, min_rows):
     attempts.append(staging)
