@@ -25,7 +25,7 @@ and to much larger archives.
   snapshot a minute from 09:30 to 16:00 New York time, 41 strikes, calls and puts, and up to 8
   expiries (the next 4 weekly and next 4 monthly).
 - **Checked before it is published.** Each day loads into its own staging table first, and these
-  checks run on staging:
+  14 checks run on staging:
   - at least 1,000,000 quotes
   - every bid at most its ask
   - no negative bid or ask
@@ -53,12 +53,18 @@ and to much larger archives.
 - **Hot and cold storage.** New days land on fast storage (SSD). A ClickHouse TTL moves days older
   than a week to a second disk you choose (`COLD_DIR`), and queries see both transparently.
 - **Checks its own claims.** Seven read-only checks test what this README promises about the
-  stored data: every loaded day has at least 1,000,000 quotes, all synthetic; every loaded day is
-  a trading day; no quote is stored twice; days older than a week are on the cold disk and newer
-  days on the SSD; every stored day still passes the 14 load checks; the latest trading day is
-  loaded; and the nightly load and the failed-load alert are switched on. The `verify_claims` job
-  runs them every day at 06:00 New York time, and their results appear on the Checks tab of the
-  `stored_option_quotes` asset in Dagster. They never write, launch runs or change a schedule.
+  stored data:
+  - every loaded day has at least 1,000,000 quotes, all synthetic
+  - every loaded day is a trading day
+  - no quote is stored twice
+  - days older than a week are on the cold disk, and newer days on the SSD
+  - every stored day still passes the 14 load checks
+  - the latest trading day is loaded
+  - the nightly load and the failed-load alert are switched on
+
+  The `verify_claims` job runs them every day at 06:00 New York time. Results appear on the Checks
+  tab of the `stored_option_quotes` asset in Dagster. The checks never write, launch runs or change
+  a schedule.
 
 ### How the synthetic quotes are made
 
@@ -120,7 +126,9 @@ Dagster's records and is skipped there.
 
 ## What a run looks like
 
-`docker compose exec -T dagster python -m pipeline.verify` on a stack with 13 loaded days:
+`docker compose exec -T dagster python -m pipeline.verify` on a stack with 13 loaded days. A fresh
+stack shows its own numbers. In the output, "hard drive" means the cold storage and "SSD" the hot
+storage.
 
 ```text
 PASS  Every loaded day has at least 1,000,000 quotes, all synthetic  — 13 days. The smallest has 4,488,680 quotes, all synthetic
@@ -160,7 +168,7 @@ The tests come in three groups:
 - **Live tests** run against the stack: the publish path against real ClickHouse, failure handling
   inside the Dagster container, and the acceptance tests in `tests/acceptance/`. The tests that
   run inside the container first check that it is running the same code as the working tree, and
-  fail if not. If you change `pipeline/`, rebuild with `docker compose up -d --build dagster`.
+  fail if not. If you change `pipeline/`, rebuild with `docker compose up -d --build dagster dagster-daemon`.
 
 The acceptance tests were written before the pipeline, as plain-language statements of what "done"
 means, e.g. *"When I reload a day, the count stays the same (no duplicates)."* They were then frozen
