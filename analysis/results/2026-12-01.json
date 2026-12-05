@@ -1,0 +1,1592 @@
+{
+  "title": "Synthetic vs real US options market, 2026-12-01",
+  "method": {
+    "trade_date": "2026-12-01",
+    "real_source": "Alpaca market data: daily option bars (/v1beta1/options/bars), contracts from /v2/options/contracts (active and inactive), underlying daily close from /v2/stocks/bars (SIP feed, raw)",
+    "real_price": "close of the contract's daily bar: its last trade of the day, not a closing quote, and not synchronous with the underlying close",
+    "synthetic_source": "ClickHouse market.option_quotes, read only",
+    "synthetic_price": "mid of the 16:00 America/New_York snapshot",
+    "synthetic_implied_vol_column": "not used; vol is solved from the mid",
+    "filters": {
+      "real_min_volume_contracts": 10,
+      "real_traded_on_trade_date": true,
+      "real_strike_window_around_spot": 0.5,
+      "real_standard_contracts_only": "root symbol = underlying, multiplier 100",
+      "out_of_the_money_only": "both sides: puts with strike < spot, calls with strike > spot (US single-stock and ETF options are American; out-of-the-money prices carry little early-exercise premium)",
+      "min_premium_usd": 0.05,
+      "synthetic_zero_bid_dropped": true,
+      "drop_reasons_in_order": {
+        "real": [
+          "nonstandard_deliverable",
+          "no_trade_on_day",
+          "volume_below_10",
+          "not_out_of_the_money",
+          "premium_below_0.05",
+          "outside_no_arbitrage_bounds",
+          "iv_not_solved"
+        ],
+        "synthetic": [
+          "not_out_of_the_money",
+          "zero_bid",
+          "premium_below_0.05",
+          "outside_no_arbitrage_bounds",
+          "iv_not_solved"
+        ],
+        "note": "each contract is counted once, under the first reason"
+      },
+      "no_arbitrage_bounds": "European: above max(0, discounted intrinsic) and below S e^(-qT) (call) or K e^(-rT) (put)"
+    },
+    "iv_model": {
+      "model": "Black-Scholes-Merton, European, continuous dividend yield",
+      "rate": 0.045,
+      "dividend_yield": "the generator's per-name constant yield on both sides; for the real side this is an approximation of the market's dividends",
+      "dividend_yields": {
+        "SPY": 0.013,
+        "QQQ": 0.006,
+        "IWM": 0.012,
+        "DIA": 0.017,
+        "AAPL": 0.005,
+        "MSFT": 0.008,
+        "NVDA": 0.0003,
+        "AMZN": 0.0,
+        "TSLA": 0.0,
+        "META": 0.0035,
+        "GOOGL": 0.0045,
+        "AMD": 0.0,
+        "NFLX": 0.0,
+        "AVGO": 0.013,
+        "JPM": 0.021,
+        "BAC": 0.023,
+        "XOM": 0.033,
+        "UNH": 0.015,
+        "COIN": 0.0,
+        "PLTR": 0.0
+      },
+      "time_to_expiry": "ACT/365 from 16:00 New York on the trade date to 16:00 New York on the expiry date",
+      "solver": "bisection on vol in [0.0001, 5.0], 60 steps"
+    },
+    "atm": "forward ATM: IV interpolated linearly in ln(K/F) between the nearest kept strikes either side of F = S e^((r-q)T)",
+    "delta_points": "0.25-delta put and call: IV interpolated linearly in BSM spot delta (computed with each contract's own solved IV) among the kept puts or calls of an expiry; needs at least 3 contracts on that side and a contract on each side of the target, no extrapolation",
+    "thirty_day": "30 calendar days: total variance (IV^2 T) linear in T between the two nearest expiries bracketing it; for ATM, 25-delta put and 25-delta call separately",
+    "rr25": "25-delta put IV minus 25-delta call IV; positive = puts dearer",
+    "put_skew": "25-delta put IV minus ATM IV",
+    "units": "IV as a decimal (0.20 = 20%); gaps in vol points (1 = 0.01)",
+    "expiries": "the synthetic day's listed expiries; the real side uses the same dates so both sides interpolate across the same expiries",
+    "accepted_noise": "real last trades happen at different times of day from each other and from the underlying close; no put-call-parity forward is used because the trades are not simultaneous",
+    "known_biases": [
+      {
+        "name": "spot_offset_real_underlying_close",
+        "affects": "real ATM IV, real rr25_30d, real put_skew_30d (and so the gaps)",
+        "direction": "real put IVs up, real call IVs down, so real rr25 and put skew are inflated, i.e. the real-minus-synthetic skew gap is biased positive",
+        "size": "SPY and QQQ: the underlying daily close sat about 0.15-0.2% above the spot implied by put-call parity on near-the-money 2027-01-15 trades, a 1-2 vol-point step between the put side and the call side at the money. Not estimated for the other names and not subtracted from any number here",
+        "cause": "non-synchronous last trades, and December ex-dividend dates that a constant dividend yield understates"
+      },
+      {
+        "name": "forward_atm_straddles_put_call_seam",
+        "affects": "real ATM IV and real put_skew_30d",
+        "direction": "kept points are puts below spot and calls above spot, so the strikes either side of the forward can be a put and a call and the interpolation then spans the put/call step above; the sign of the ATM error is not determined here",
+        "size": "not estimated; about the 1-2 vol-point step at most for SPY and QQQ"
+      },
+      {
+        "name": "american_exercise_vs_european_model",
+        "affects": "real IVs, mostly long-dated puts",
+        "direction": "pushes long-dated real put IVs up slightly",
+        "size": "not estimated; out-of-the-money filtering limits it"
+      },
+      {
+        "name": "last_trade_vs_16:00_mid",
+        "affects": "real IVs, especially in the wings (25-delta points)",
+        "direction": "no systematic sign; the real side is noisier than the synthetic side, so a real-vs-synthetic gap on one name can be noise",
+        "size": "not estimated"
+      },
+      {
+        "name": "selection_differences",
+        "affects": "which strikes feed ATM, rr25 and put_skew on each side",
+        "direction": "real keeps only traded contracts above the volume floor; synthetic drops only zero-bid quotes. The counts differ per name (SPY uses many more real contracts than synthetic), so the two sides are not interpolated over the same strikes",
+        "size": "see contracts_used and contracts_dropped for each name and side"
+      }
+    ]
+  },
+  "summary": {
+    "names": 20,
+    "names_with_atm_both_sides": 20,
+    "median_abs_atm_gap_vol_points": 5.33,
+    "mean_atm_gap_synthetic_minus_real_vol_points": -2.78,
+    "names_with_rr_both_sides": 20,
+    "names_rr_sign_agrees": 20,
+    "names_puts_dearer_real": 20,
+    "names_puts_dearer_synthetic": 20,
+    "median_abs_rr_gap_vol_points": 2.79,
+    "names_with_put_skew_both_sides": 20,
+    "names_put_skew_sign_agrees": 20,
+    "spearman_atm_iv_30d": 0.8917,
+    "spearman_rr25_30d": 0.2752,
+    "spearman_put_skew_30d": 0.2641
+  },
+  "data_notes": [],
+  "underlyings": {
+    "SPY": {
+      "real": {
+        "atm_iv_30d": 0.1481,
+        "rr25_30d": 0.062,
+        "put_skew_30d": 0.0447,
+        "put25_iv_30d": 0.1928,
+        "call25_iv_30d": 0.1307,
+        "contracts_used": 727,
+        "contracts_dropped": {
+          "no_trade_on_day": 990,
+          "not_out_of_the_money": 306,
+          "premium_below_0.05": 183,
+          "volume_below_10": 316
+        },
+        "expiry_points_missing": []
+      },
+      "synthetic": {
+        "atm_iv_30d": 0.1494,
+        "rr25_30d": 0.0331,
+        "put_skew_30d": 0.0295,
+        "put25_iv_30d": 0.1789,
+        "call25_iv_30d": 0.1458,
+        "contracts_used": 148,
+        "contracts_dropped": {
+          "not_out_of_the_money": 287,
+          "premium_below_0.05": 14,
+          "zero_bid": 125
+        },
+        "expiry_points_missing": [
+          {
+            "days": 3,
+            "put25": "no_contract_beyond_0.25_delta",
+            "call25": "fewer_than_3_contracts"
+          }
+        ]
+      },
+      "atm_gap_30d_synthetic_minus_real_vol_points": 0.13,
+      "term_structure": [
+        {
+          "days": 3,
+          "real_atm_iv": 0.1663,
+          "synthetic_atm_iv": 0.1523
+        },
+        {
+          "days": 10,
+          "real_atm_iv": 0.1682,
+          "synthetic_atm_iv": 0.1506
+        },
+        {
+          "days": 17,
+          "real_atm_iv": 0.1577,
+          "synthetic_atm_iv": 0.15
+        },
+        {
+          "days": 23,
+          "real_atm_iv": 0.1456,
+          "synthetic_atm_iv": 0.1497
+        },
+        {
+          "days": 45,
+          "real_atm_iv": 0.1507,
+          "synthetic_atm_iv": 0.149
+        },
+        {
+          "days": 80,
+          "real_atm_iv": 0.16,
+          "synthetic_atm_iv": 0.1493
+        },
+        {
+          "days": 108,
+          "real_atm_iv": 0.1654,
+          "synthetic_atm_iv": 0.1496
+        }
+      ]
+    },
+    "QQQ": {
+      "real": {
+        "atm_iv_30d": 0.233,
+        "rr25_30d": 0.0738,
+        "put_skew_30d": 0.0491,
+        "put25_iv_30d": 0.2821,
+        "call25_iv_30d": 0.2083,
+        "contracts_used": 871,
+        "contracts_dropped": {
+          "no_trade_on_day": 1223,
+          "not_out_of_the_money": 300,
+          "premium_below_0.05": 66,
+          "volume_below_10": 396
+        },
+        "expiry_points_missing": []
+      },
+      "synthetic": {
+        "atm_iv_30d": 0.1783,
+        "rr25_30d": 0.0394,
+        "put_skew_30d": 0.0335,
+        "put25_iv_30d": 0.2119,
+        "call25_iv_30d": 0.1725,
+        "contracts_used": 148,
+        "contracts_dropped": {
+          "not_out_of_the_money": 287,
+          "premium_below_0.05": 15,
+          "zero_bid": 124
+        },
+        "expiry_points_missing": [
+          {
+            "days": 3,
+            "call25": "fewer_than_3_contracts"
+          }
+        ]
+      },
+      "atm_gap_30d_synthetic_minus_real_vol_points": -5.47,
+      "term_structure": [
+        {
+          "days": 3,
+          "real_atm_iv": 0.2845,
+          "synthetic_atm_iv": 0.1795
+        },
+        {
+          "days": 10,
+          "real_atm_iv": 0.2615,
+          "synthetic_atm_iv": 0.1788
+        },
+        {
+          "days": 17,
+          "real_atm_iv": 0.2511,
+          "synthetic_atm_iv": 0.1785
+        },
+        {
+          "days": 23,
+          "real_atm_iv": 0.2315,
+          "synthetic_atm_iv": 0.1784
+        },
+        {
+          "days": 45,
+          "real_atm_iv": 0.2345,
+          "synthetic_atm_iv": 0.1782
+        },
+        {
+          "days": 80,
+          "real_atm_iv": 0.2314,
+          "synthetic_atm_iv": 0.178
+        },
+        {
+          "days": 108,
+          "real_atm_iv": 0.2343,
+          "synthetic_atm_iv": 0.1776
+        }
+      ]
+    },
+    "IWM": {
+      "real": {
+        "atm_iv_30d": 0.1827,
+        "rr25_30d": 0.06,
+        "put_skew_30d": 0.0395,
+        "put25_iv_30d": 0.2222,
+        "call25_iv_30d": 0.1622,
+        "contracts_used": 279,
+        "contracts_dropped": {
+          "no_trade_on_day": 684,
+          "not_out_of_the_money": 141,
+          "premium_below_0.05": 36,
+          "volume_below_10": 148
+        },
+        "expiry_points_missing": []
+      },
+      "synthetic": {
+        "atm_iv_30d": 0.2237,
+        "rr25_30d": 0.0362,
+        "put_skew_30d": 0.0324,
+        "put25_iv_30d": 0.2561,
+        "call25_iv_30d": 0.2199,
+        "contracts_used": 174,
+        "contracts_dropped": {
+          "not_out_of_the_money": 287,
+          "premium_below_0.05": 14,
+          "zero_bid": 99
+        },
+        "expiry_points_missing": [
+          {
+            "days": 3,
+            "call25": "fewer_than_3_contracts"
+          }
+        ]
+      },
+      "atm_gap_30d_synthetic_minus_real_vol_points": 4.1,
+      "term_structure": [
+        {
+          "days": 3,
+          "real_atm_iv": 0.1942,
+          "synthetic_atm_iv": 0.224
+        },
+        {
+          "days": 10,
+          "real_atm_iv": 0.1981,
+          "synthetic_atm_iv": 0.2238
+        },
+        {
+          "days": 17,
+          "real_atm_iv": 0.1792,
+          "synthetic_atm_iv": 0.2239
+        },
+        {
+          "days": 23,
+          "real_atm_iv": 0.1739,
+          "synthetic_atm_iv": 0.2238
+        },
+        {
+          "days": 45,
+          "real_atm_iv": 0.1918,
+          "synthetic_atm_iv": 0.2237
+        },
+        {
+          "days": 80,
+          "real_atm_iv": 0.1923,
+          "synthetic_atm_iv": 0.2236
+        },
+        {
+          "days": 108,
+          "real_atm_iv": 0.2004,
+          "synthetic_atm_iv": 0.2235
+        }
+      ]
+    },
+    "DIA": {
+      "real": {
+        "atm_iv_30d": 0.1421,
+        "rr25_30d": 0.0403,
+        "put_skew_30d": 0.0298,
+        "put25_iv_30d": 0.1719,
+        "call25_iv_30d": 0.1316,
+        "contracts_used": 166,
+        "contracts_dropped": {
+          "no_trade_on_day": 922,
+          "not_out_of_the_money": 43,
+          "premium_below_0.05": 5,
+          "volume_below_10": 270
+        },
+        "expiry_points_missing": []
+      },
+      "synthetic": {
+        "atm_iv_30d": 0.1436,
+        "rr25_30d": 0.0317,
+        "put_skew_30d": 0.0273,
+        "put25_iv_30d": 0.1709,
+        "call25_iv_30d": 0.1392,
+        "contracts_used": 112,
+        "contracts_dropped": {
+          "not_out_of_the_money": 287,
+          "premium_below_0.05": 16,
+          "zero_bid": 159
+        },
+        "expiry_points_missing": [
+          {
+            "days": 3,
+            "put25": "fewer_than_3_contracts",
+            "call25": "fewer_than_3_contracts"
+          }
+        ]
+      },
+      "atm_gap_30d_synthetic_minus_real_vol_points": 0.15,
+      "term_structure": [
+        {
+          "days": 3,
+          "real_atm_iv": 0.164,
+          "synthetic_atm_iv": 0.1479
+        },
+        {
+          "days": 10,
+          "real_atm_iv": 0.1584,
+          "synthetic_atm_iv": 0.1458
+        },
+        {
+          "days": 17,
+          "real_atm_iv": 0.158,
+          "synthetic_atm_iv": 0.1446
+        },
+        {
+          "days": 23,
+          "real_atm_iv": 0.144,
+          "synthetic_atm_iv": 0.1439
+        },
+        {
+          "days": 45,
+          "real_atm_iv": 0.14,
+          "synthetic_atm_iv": 0.1433
+        },
+        {
+          "days": 80,
+          "real_atm_iv": 0.1554,
+          "synthetic_atm_iv": 0.1422
+        },
+        {
+          "days": 108,
+          "real_atm_iv": 0.1548,
+          "synthetic_atm_iv": 0.1425
+        }
+      ]
+    },
+    "AAPL": {
+      "real": {
+        "atm_iv_30d": 0.2207,
+        "rr25_30d": 0.0389,
+        "put_skew_30d": 0.0228,
+        "put25_iv_30d": 0.2435,
+        "call25_iv_30d": 0.2046,
+        "contracts_used": 227,
+        "contracts_dropped": {
+          "no_trade_on_day": 270,
+          "not_out_of_the_money": 160,
+          "premium_below_0.05": 49,
+          "volume_below_10": 132
+        },
+        "expiry_points_missing": []
+      },
+      "synthetic": {
+        "atm_iv_30d": 0.3056,
+        "rr25_30d": 0.0133,
+        "put_skew_30d": 0.0154,
+        "put25_iv_30d": 0.321,
+        "call25_iv_30d": 0.3077,
+        "contracts_used": 217,
+        "contracts_dropped": {
+          "not_out_of_the_money": 287,
+          "premium_below_0.05": 13,
+          "zero_bid": 57
+        },
+        "expiry_points_missing": []
+      },
+      "atm_gap_30d_synthetic_minus_real_vol_points": 8.49,
+      "term_structure": [
+        {
+          "days": 3,
+          "real_atm_iv": 0.2485,
+          "synthetic_atm_iv": 0.3055
+        },
+        {
+          "days": 10,
+          "real_atm_iv": 0.2296,
+          "synthetic_atm_iv": 0.3043
+        },
+        {
+          "days": 17,
+          "real_atm_iv": 0.2239,
+          "synthetic_atm_iv": 0.3056
+        },
+        {
+          "days": 23,
+          "real_atm_iv": 0.2234,
+          "synthetic_atm_iv": 0.3058
+        },
+        {
+          "days": 45,
+          "real_atm_iv": 0.2178,
+          "synthetic_atm_iv": 0.3054
+        },
+        {
+          "days": 80,
+          "real_atm_iv": 0.2483,
+          "synthetic_atm_iv": 0.3055
+        },
+        {
+          "days": 108,
+          "real_atm_iv": 0.2526,
+          "synthetic_atm_iv": 0.3049
+        }
+      ]
+    },
+    "MSFT": {
+      "real": {
+        "atm_iv_30d": 0.3193,
+        "rr25_30d": 0.0365,
+        "put_skew_30d": 0.0228,
+        "put25_iv_30d": 0.3421,
+        "call25_iv_30d": 0.3056,
+        "contracts_used": 392,
+        "contracts_dropped": {
+          "no_trade_on_day": 455,
+          "not_out_of_the_money": 182,
+          "premium_below_0.05": 56,
+          "volume_below_10": 223
+        },
+        "expiry_points_missing": []
+      },
+      "synthetic": {
+        "atm_iv_30d": 0.2563,
+        "rr25_30d": 0.0119,
+        "put_skew_30d": 0.0127,
+        "put25_iv_30d": 0.269,
+        "call25_iv_30d": 0.2571,
+        "contracts_used": 179,
+        "contracts_dropped": {
+          "not_out_of_the_money": 287,
+          "premium_below_0.05": 13,
+          "zero_bid": 95
+        },
+        "expiry_points_missing": []
+      },
+      "atm_gap_30d_synthetic_minus_real_vol_points": -6.3,
+      "term_structure": [
+        {
+          "days": 3,
+          "real_atm_iv": 0.3916,
+          "synthetic_atm_iv": 0.2564
+        },
+        {
+          "days": 10,
+          "real_atm_iv": 0.351,
+          "synthetic_atm_iv": 0.2563
+        },
+        {
+          "days": 17,
+          "real_atm_iv": 0.3431,
+          "synthetic_atm_iv": 0.2566
+        },
+        {
+          "days": 23,
+          "real_atm_iv": 0.3271,
+          "synthetic_atm_iv": 0.2562
+        },
+        {
+          "days": 45,
+          "real_atm_iv": 0.3106,
+          "synthetic_atm_iv": 0.2564
+        },
+        {
+          "days": 80,
+          "real_atm_iv": 0.3413,
+          "synthetic_atm_iv": 0.256
+        },
+        {
+          "days": 108,
+          "real_atm_iv": 0.3357,
+          "synthetic_atm_iv": 0.2562
+        }
+      ]
+    },
+    "NVDA": {
+      "real": {
+        "atm_iv_30d": 0.5413,
+        "rr25_30d": 0.0438,
+        "put_skew_30d": 0.0258,
+        "put25_iv_30d": 0.5671,
+        "call25_iv_30d": 0.5233,
+        "contracts_used": 374,
+        "contracts_dropped": {
+          "no_trade_on_day": 149,
+          "not_out_of_the_money": 263,
+          "premium_below_0.05": 45,
+          "volume_below_10": 113
+        },
+        "expiry_points_missing": []
+      },
+      "synthetic": {
+        "atm_iv_30d": 0.4166,
+        "rr25_30d": 0.0096,
+        "put_skew_30d": 0.0162,
+        "put25_iv_30d": 0.4328,
+        "call25_iv_30d": 0.4232,
+        "contracts_used": 234,
+        "contracts_dropped": {
+          "not_out_of_the_money": 287,
+          "premium_below_0.05": 11,
+          "zero_bid": 42
+        },
+        "expiry_points_missing": []
+      },
+      "atm_gap_30d_synthetic_minus_real_vol_points": -12.47,
+      "term_structure": [
+        {
+          "days": 3,
+          "real_atm_iv": 0.8207,
+          "synthetic_atm_iv": 0.4167
+        },
+        {
+          "days": 10,
+          "real_atm_iv": 0.6322,
+          "synthetic_atm_iv": 0.4174
+        },
+        {
+          "days": 17,
+          "real_atm_iv": 0.5858,
+          "synthetic_atm_iv": 0.4164
+        },
+        {
+          "days": 23,
+          "real_atm_iv": 0.5656,
+          "synthetic_atm_iv": 0.4165
+        },
+        {
+          "days": 45,
+          "real_atm_iv": 0.5135,
+          "synthetic_atm_iv": 0.4167
+        },
+        {
+          "days": 80,
+          "real_atm_iv": 0.4785,
+          "synthetic_atm_iv": 0.4163
+        },
+        {
+          "days": 108,
+          "real_atm_iv": 0.4762,
+          "synthetic_atm_iv": 0.4169
+        }
+      ]
+    },
+    "AMZN": {
+      "real": {
+        "atm_iv_30d": 0.347,
+        "rr25_30d": 0.0412,
+        "put_skew_30d": 0.0217,
+        "put25_iv_30d": 0.3686,
+        "call25_iv_30d": 0.3274,
+        "contracts_used": 244,
+        "contracts_dropped": {
+          "no_trade_on_day": 244,
+          "not_out_of_the_money": 139,
+          "premium_below_0.05": 33,
+          "volume_below_10": 110
+        },
+        "expiry_points_missing": []
+      },
+      "synthetic": {
+        "atm_iv_30d": 0.3395,
+        "rr25_30d": 0.0143,
+        "put_skew_30d": 0.019,
+        "put25_iv_30d": 0.3585,
+        "call25_iv_30d": 0.3442,
+        "contracts_used": 248,
+        "contracts_dropped": {
+          "not_out_of_the_money": 287,
+          "premium_below_0.05": 10,
+          "zero_bid": 29
+        },
+        "expiry_points_missing": [
+          {
+            "days": 108,
+            "call25": "no_contract_beyond_0.25_delta"
+          }
+        ]
+      },
+      "atm_gap_30d_synthetic_minus_real_vol_points": -0.75,
+      "term_structure": [
+        {
+          "days": 3,
+          "real_atm_iv": 0.4484,
+          "synthetic_atm_iv": 0.3398
+        },
+        {
+          "days": 10,
+          "real_atm_iv": 0.3717,
+          "synthetic_atm_iv": 0.3389
+        },
+        {
+          "days": 17,
+          "real_atm_iv": 0.3682,
+          "synthetic_atm_iv": 0.3388
+        },
+        {
+          "days": 23,
+          "real_atm_iv": 0.3563,
+          "synthetic_atm_iv": 0.3398
+        },
+        {
+          "days": 45,
+          "real_atm_iv": 0.3365,
+          "synthetic_atm_iv": 0.3393
+        },
+        {
+          "days": 80,
+          "real_atm_iv": 0.3718,
+          "synthetic_atm_iv": 0.3391
+        },
+        {
+          "days": 108,
+          "real_atm_iv": 0.3665,
+          "synthetic_atm_iv": 0.3393
+        }
+      ]
+    },
+    "TSLA": {
+      "real": {
+        "atm_iv_30d": 0.4396,
+        "rr25_30d": 0.0532,
+        "put_skew_30d": 0.0308,
+        "put25_iv_30d": 0.4704,
+        "call25_iv_30d": 0.4172,
+        "contracts_used": 484,
+        "contracts_dropped": {
+          "no_trade_on_day": 318,
+          "not_out_of_the_money": 231,
+          "premium_below_0.05": 31,
+          "volume_below_10": 200
+        },
+        "expiry_points_missing": []
+      },
+      "synthetic": {
+        "atm_iv_30d": 0.5487,
+        "rr25_30d": 0.0057,
+        "put_skew_30d": 0.0144,
+        "put25_iv_30d": 0.5631,
+        "call25_iv_30d": 0.5573,
+        "contracts_used": 267,
+        "contracts_dropped": {
+          "not_out_of_the_money": 287,
+          "premium_below_0.05": 5,
+          "zero_bid": 15
+        },
+        "expiry_points_missing": [
+          {
+            "days": 80,
+            "call25": "no_contract_beyond_0.25_delta"
+          },
+          {
+            "days": 108,
+            "call25": "no_contract_beyond_0.25_delta"
+          }
+        ]
+      },
+      "atm_gap_30d_synthetic_minus_real_vol_points": 10.91,
+      "term_structure": [
+        {
+          "days": 3,
+          "real_atm_iv": 0.5209,
+          "synthetic_atm_iv": 0.5469
+        },
+        {
+          "days": 10,
+          "real_atm_iv": 0.4767,
+          "synthetic_atm_iv": 0.5489
+        },
+        {
+          "days": 17,
+          "real_atm_iv": 0.4615,
+          "synthetic_atm_iv": 0.548
+        },
+        {
+          "days": 23,
+          "real_atm_iv": 0.45,
+          "synthetic_atm_iv": 0.5483
+        },
+        {
+          "days": 45,
+          "real_atm_iv": 0.4278,
+          "synthetic_atm_iv": 0.5491
+        },
+        {
+          "days": 80,
+          "real_atm_iv": 0.4435,
+          "synthetic_atm_iv": 0.5488
+        },
+        {
+          "days": 108,
+          "real_atm_iv": 0.445,
+          "synthetic_atm_iv": 0.5484
+        }
+      ]
+    },
+    "META": {
+      "real": {
+        "atm_iv_30d": 0.4049,
+        "rr25_30d": 0.026,
+        "put_skew_30d": 0.0059,
+        "put25_iv_30d": 0.4108,
+        "call25_iv_30d": 0.3848,
+        "contracts_used": 516,
+        "contracts_dropped": {
+          "no_trade_on_day": 679,
+          "not_out_of_the_money": 189,
+          "premium_below_0.05": 38,
+          "volume_below_10": 334
+        },
+        "expiry_points_missing": []
+      },
+      "synthetic": {
+        "atm_iv_30d": 0.353,
+        "rr25_30d": 0.0173,
+        "put_skew_30d": 0.0227,
+        "put25_iv_30d": 0.3757,
+        "call25_iv_30d": 0.3584,
+        "contracts_used": 217,
+        "contracts_dropped": {
+          "not_out_of_the_money": 287,
+          "premium_below_0.05": 13,
+          "zero_bid": 57
+        },
+        "expiry_points_missing": []
+      },
+      "atm_gap_30d_synthetic_minus_real_vol_points": -5.19,
+      "term_structure": [
+        {
+          "days": 3,
+          "real_atm_iv": 0.4533,
+          "synthetic_atm_iv": 0.3533
+        },
+        {
+          "days": 10,
+          "real_atm_iv": 0.4123,
+          "synthetic_atm_iv": 0.3532
+        },
+        {
+          "days": 17,
+          "real_atm_iv": 0.4133,
+          "synthetic_atm_iv": 0.3531
+        },
+        {
+          "days": 23,
+          "real_atm_iv": 0.4204,
+          "synthetic_atm_iv": 0.3531
+        },
+        {
+          "days": 45,
+          "real_atm_iv": 0.3872,
+          "synthetic_atm_iv": 0.3528
+        },
+        {
+          "days": 80,
+          "real_atm_iv": 0.4428,
+          "synthetic_atm_iv": 0.3528
+        },
+        {
+          "days": 108,
+          "real_atm_iv": 0.4337,
+          "synthetic_atm_iv": 0.353
+        }
+      ]
+    },
+    "GOOGL": {
+      "real": {
+        "atm_iv_30d": 0.3494,
+        "rr25_30d": 0.0294,
+        "put_skew_30d": 0.0184,
+        "put25_iv_30d": 0.3678,
+        "call25_iv_30d": 0.3384,
+        "contracts_used": 287,
+        "contracts_dropped": {
+          "no_trade_on_day": 344,
+          "not_out_of_the_money": 141,
+          "premium_below_0.05": 34,
+          "volume_below_10": 152
+        },
+        "expiry_points_missing": []
+      },
+      "synthetic": {
+        "atm_iv_30d": 0.319,
+        "rr25_30d": 0.0145,
+        "put_skew_30d": 0.0184,
+        "put25_iv_30d": 0.3373,
+        "call25_iv_30d": 0.3229,
+        "contracts_used": 232,
+        "contracts_dropped": {
+          "not_out_of_the_money": 287,
+          "premium_below_0.05": 13,
+          "zero_bid": 42
+        },
+        "expiry_points_missing": []
+      },
+      "atm_gap_30d_synthetic_minus_real_vol_points": -3.04,
+      "term_structure": [
+        {
+          "days": 3,
+          "real_atm_iv": 0.4111,
+          "synthetic_atm_iv": 0.3194
+        },
+        {
+          "days": 10,
+          "real_atm_iv": 0.3791,
+          "synthetic_atm_iv": 0.3195
+        },
+        {
+          "days": 17,
+          "real_atm_iv": 0.366,
+          "synthetic_atm_iv": 0.3195
+        },
+        {
+          "days": 23,
+          "real_atm_iv": 0.3573,
+          "synthetic_atm_iv": 0.3188
+        },
+        {
+          "days": 45,
+          "real_atm_iv": 0.3404,
+          "synthetic_atm_iv": 0.3191
+        },
+        {
+          "days": 80,
+          "real_atm_iv": 0.3713,
+          "synthetic_atm_iv": 0.3191
+        },
+        {
+          "days": 108,
+          "real_atm_iv": 0.3622,
+          "synthetic_atm_iv": 0.3193
+        }
+      ]
+    },
+    "AMD": {
+      "real": {
+        "atm_iv_30d": 0.671,
+        "rr25_30d": 0.0482,
+        "put_skew_30d": 0.0242,
+        "put25_iv_30d": 0.6952,
+        "call25_iv_30d": 0.647,
+        "contracts_used": 484,
+        "contracts_dropped": {
+          "iv_not_solved": 1,
+          "no_trade_on_day": 430,
+          "not_out_of_the_money": 218,
+          "premium_below_0.05": 29,
+          "volume_below_10": 202
+        },
+        "expiry_points_missing": []
+      },
+      "synthetic": {
+        "atm_iv_30d": 0.4501,
+        "rr25_30d": 0.0083,
+        "put_skew_30d": 0.016,
+        "put25_iv_30d": 0.466,
+        "call25_iv_30d": 0.4577,
+        "contracts_used": 252,
+        "contracts_dropped": {
+          "not_out_of_the_money": 287,
+          "premium_below_0.05": 9,
+          "zero_bid": 26
+        },
+        "expiry_points_missing": [
+          {
+            "days": 108,
+            "call25": "no_contract_beyond_0.25_delta"
+          }
+        ]
+      },
+      "atm_gap_30d_synthetic_minus_real_vol_points": -22.09,
+      "term_structure": [
+        {
+          "days": 3,
+          "real_atm_iv": 0.8467,
+          "synthetic_atm_iv": 0.4503
+        },
+        {
+          "days": 10,
+          "real_atm_iv": 0.7577,
+          "synthetic_atm_iv": 0.4516
+        },
+        {
+          "days": 17,
+          "real_atm_iv": 0.7291,
+          "synthetic_atm_iv": 0.4517
+        },
+        {
+          "days": 23,
+          "real_atm_iv": 0.7002,
+          "synthetic_atm_iv": 0.4495
+        },
+        {
+          "days": 45,
+          "real_atm_iv": 0.6374,
+          "synthetic_atm_iv": 0.4507
+        },
+        {
+          "days": 80,
+          "real_atm_iv": 0.6351,
+          "synthetic_atm_iv": 0.4511
+        },
+        {
+          "days": 108,
+          "real_atm_iv": 0.632,
+          "synthetic_atm_iv": 0.4511
+        }
+      ]
+    },
+    "NFLX": {
+      "real": {
+        "atm_iv_30d": 0.3509,
+        "rr25_30d": 0.0266,
+        "put_skew_30d": 0.02,
+        "put25_iv_30d": 0.3709,
+        "call25_iv_30d": 0.3442,
+        "contracts_used": 140,
+        "contracts_dropped": {
+          "no_trade_on_day": 192,
+          "not_out_of_the_money": 76,
+          "premium_below_0.05": 35,
+          "volume_below_10": 135
+        },
+        "expiry_points_missing": []
+      },
+      "synthetic": {
+        "atm_iv_30d": 0.3274,
+        "rr25_30d": 0.0172,
+        "put_skew_30d": 0.0238,
+        "put25_iv_30d": 0.3512,
+        "call25_iv_30d": 0.334,
+        "contracts_used": 247,
+        "contracts_dropped": {
+          "not_out_of_the_money": 287,
+          "premium_below_0.05": 7,
+          "zero_bid": 33
+        },
+        "expiry_points_missing": []
+      },
+      "atm_gap_30d_synthetic_minus_real_vol_points": -2.35,
+      "term_structure": [
+        {
+          "days": 3,
+          "real_atm_iv": 0.399,
+          "synthetic_atm_iv": 0.3271
+        },
+        {
+          "days": 10,
+          "real_atm_iv": 0.3574,
+          "synthetic_atm_iv": 0.3273
+        },
+        {
+          "days": 17,
+          "real_atm_iv": 0.3615,
+          "synthetic_atm_iv": 0.3271
+        },
+        {
+          "days": 23,
+          "real_atm_iv": 0.3437,
+          "synthetic_atm_iv": 0.3274
+        },
+        {
+          "days": 45,
+          "real_atm_iv": 0.3586,
+          "synthetic_atm_iv": 0.3274
+        },
+        {
+          "days": 80,
+          "real_atm_iv": 0.4267,
+          "synthetic_atm_iv": 0.327
+        },
+        {
+          "days": 108,
+          "real_atm_iv": 0.4062,
+          "synthetic_atm_iv": 0.3274
+        }
+      ]
+    },
+    "AVGO": {
+      "real": {
+        "atm_iv_30d": 0.5464,
+        "rr25_30d": 0.0124,
+        "put_skew_30d": 0.0153,
+        "put25_iv_30d": 0.5616,
+        "call25_iv_30d": 0.5492,
+        "contracts_used": 340,
+        "contracts_dropped": {
+          "no_trade_on_day": 330,
+          "not_out_of_the_money": 151,
+          "premium_below_0.05": 21,
+          "volume_below_10": 154
+        },
+        "expiry_points_missing": []
+      },
+      "synthetic": {
+        "atm_iv_30d": 0.4107,
+        "rr25_30d": 0.0193,
+        "put_skew_30d": 0.0295,
+        "put25_iv_30d": 0.4402,
+        "call25_iv_30d": 0.4209,
+        "contracts_used": 247,
+        "contracts_dropped": {
+          "not_out_of_the_money": 287,
+          "premium_below_0.05": 9,
+          "zero_bid": 31
+        },
+        "expiry_points_missing": []
+      },
+      "atm_gap_30d_synthetic_minus_real_vol_points": -13.57,
+      "term_structure": [
+        {
+          "days": 3,
+          "real_atm_iv": 0.6346,
+          "synthetic_atm_iv": 0.4108
+        },
+        {
+          "days": 10,
+          "real_atm_iv": 0.7465,
+          "synthetic_atm_iv": 0.4101
+        },
+        {
+          "days": 17,
+          "real_atm_iv": 0.6548,
+          "synthetic_atm_iv": 0.4105
+        },
+        {
+          "days": 23,
+          "real_atm_iv": 0.5833,
+          "synthetic_atm_iv": 0.4103
+        },
+        {
+          "days": 45,
+          "real_atm_iv": 0.5028,
+          "synthetic_atm_iv": 0.411
+        },
+        {
+          "days": 80,
+          "real_atm_iv": 0.4828,
+          "synthetic_atm_iv": 0.4108
+        },
+        {
+          "days": 108,
+          "real_atm_iv": 0.498,
+          "synthetic_atm_iv": 0.4105
+        }
+      ]
+    },
+    "JPM": {
+      "real": {
+        "atm_iv_30d": 0.2485,
+        "rr25_30d": 0.0575,
+        "put_skew_30d": 0.0347,
+        "put25_iv_30d": 0.2833,
+        "call25_iv_30d": 0.2257,
+        "contracts_used": 141,
+        "contracts_dropped": {
+          "no_trade_on_day": 587,
+          "not_out_of_the_money": 35,
+          "premium_below_0.05": 18,
+          "volume_below_10": 131
+        },
+        "expiry_points_missing": [
+          {
+            "days": 23,
+            "put25": "fewer_than_3_contracts"
+          }
+        ]
+      },
+      "synthetic": {
+        "atm_iv_30d": 0.1939,
+        "rr25_30d": 0.0135,
+        "put_skew_30d": 0.0126,
+        "put25_iv_30d": 0.2065,
+        "call25_iv_30d": 0.193,
+        "contracts_used": 150,
+        "contracts_dropped": {
+          "not_out_of_the_money": 287,
+          "premium_below_0.05": 14,
+          "zero_bid": 123
+        },
+        "expiry_points_missing": [
+          {
+            "days": 3,
+            "call25": "fewer_than_3_contracts"
+          }
+        ]
+      },
+      "atm_gap_30d_synthetic_minus_real_vol_points": -5.46,
+      "term_structure": [
+        {
+          "days": 3,
+          "real_atm_iv": 0.2638,
+          "synthetic_atm_iv": 0.1942
+        },
+        {
+          "days": 10,
+          "real_atm_iv": 0.2455,
+          "synthetic_atm_iv": 0.1941
+        },
+        {
+          "days": 17,
+          "real_atm_iv": 0.2443,
+          "synthetic_atm_iv": 0.194
+        },
+        {
+          "days": 23,
+          "real_atm_iv": 0.2454,
+          "synthetic_atm_iv": 0.194
+        },
+        {
+          "days": 45,
+          "real_atm_iv": 0.2519,
+          "synthetic_atm_iv": 0.1938
+        },
+        {
+          "days": 80,
+          "real_atm_iv": 0.2443,
+          "synthetic_atm_iv": 0.1936
+        },
+        {
+          "days": 108,
+          "real_atm_iv": 0.2422,
+          "synthetic_atm_iv": 0.1936
+        }
+      ]
+    },
+    "BAC": {
+      "real": {
+        "atm_iv_30d": 0.2527,
+        "rr25_30d": 0.0621,
+        "put_skew_30d": 0.0478,
+        "put25_iv_30d": 0.3005,
+        "call25_iv_30d": 0.2385,
+        "contracts_used": 83,
+        "contracts_dropped": {
+          "no_trade_on_day": 226,
+          "not_out_of_the_money": 43,
+          "premium_below_0.05": 27,
+          "volume_below_10": 75
+        },
+        "expiry_points_missing": []
+      },
+      "synthetic": {
+        "atm_iv_30d": 0.264,
+        "rr25_30d": 0.0174,
+        "put_skew_30d": 0.0179,
+        "put25_iv_30d": 0.282,
+        "call25_iv_30d": 0.2645,
+        "contracts_used": 154,
+        "contracts_dropped": {
+          "not_out_of_the_money": 287,
+          "premium_below_0.05": 20,
+          "zero_bid": 113
+        },
+        "expiry_points_missing": [
+          {
+            "days": 3,
+            "put25": "fewer_than_3_contracts",
+            "call25": "fewer_than_3_contracts"
+          }
+        ]
+      },
+      "atm_gap_30d_synthetic_minus_real_vol_points": 1.13,
+      "term_structure": [
+        {
+          "days": 3,
+          "real_atm_iv": 0.3415,
+          "synthetic_atm_iv": 0.2665
+        },
+        {
+          "days": 10,
+          "real_atm_iv": 0.282,
+          "synthetic_atm_iv": 0.2633
+        },
+        {
+          "days": 17,
+          "real_atm_iv": 0.2579,
+          "synthetic_atm_iv": 0.2631
+        },
+        {
+          "days": 23,
+          "real_atm_iv": 0.236,
+          "synthetic_atm_iv": 0.2642
+        },
+        {
+          "days": 45,
+          "real_atm_iv": 0.2698,
+          "synthetic_atm_iv": 0.2638
+        },
+        {
+          "days": 80,
+          "real_atm_iv": 0.263,
+          "synthetic_atm_iv": 0.2639
+        },
+        {
+          "days": 108,
+          "real_atm_iv": 0.2602,
+          "synthetic_atm_iv": 0.2627
+        }
+      ]
+    },
+    "XOM": {
+      "real": {
+        "atm_iv_30d": 0.2659,
+        "rr25_30d": 0.005,
+        "put_skew_30d": 0.0023,
+        "put25_iv_30d": 0.2682,
+        "call25_iv_30d": 0.2632,
+        "contracts_used": 106,
+        "contracts_dropped": {
+          "no_trade_on_day": 289,
+          "not_out_of_the_money": 34,
+          "premium_below_0.05": 11,
+          "volume_below_10": 78
+        },
+        "expiry_points_missing": [
+          {
+            "days": 23,
+            "put25": "no_contract_beyond_0.25_delta"
+          }
+        ]
+      },
+      "synthetic": {
+        "atm_iv_30d": 0.2158,
+        "rr25_30d": 0.0108,
+        "put_skew_30d": 0.0113,
+        "put25_iv_30d": 0.2271,
+        "call25_iv_30d": 0.2163,
+        "contracts_used": 105,
+        "contracts_dropped": {
+          "not_out_of_the_money": 287,
+          "premium_below_0.05": 18,
+          "zero_bid": 164
+        },
+        "expiry_points_missing": [
+          {
+            "days": 3,
+            "put25": "fewer_than_3_contracts",
+            "call25": "fewer_than_3_contracts"
+          }
+        ]
+      },
+      "atm_gap_30d_synthetic_minus_real_vol_points": -5.01,
+      "term_structure": [
+        {
+          "days": 3,
+          "real_atm_iv": 0.3289,
+          "synthetic_atm_iv": 0.2154
+        },
+        {
+          "days": 10,
+          "real_atm_iv": 0.3055,
+          "synthetic_atm_iv": 0.2162
+        },
+        {
+          "days": 17,
+          "real_atm_iv": 0.2912,
+          "synthetic_atm_iv": 0.2162
+        },
+        {
+          "days": 23,
+          "real_atm_iv": 0.2704,
+          "synthetic_atm_iv": 0.2161
+        },
+        {
+          "days": 45,
+          "real_atm_iv": 0.2608,
+          "synthetic_atm_iv": 0.2155
+        },
+        {
+          "days": 80,
+          "real_atm_iv": 0.2739,
+          "synthetic_atm_iv": 0.2155
+        },
+        {
+          "days": 108,
+          "real_atm_iv": 0.2758,
+          "synthetic_atm_iv": 0.2157
+        }
+      ]
+    },
+    "UNH": {
+      "real": {
+        "atm_iv_30d": 0.3559,
+        "rr25_30d": 0.0617,
+        "put_skew_30d": 0.0226,
+        "put25_iv_30d": 0.3784,
+        "call25_iv_30d": 0.3168,
+        "contracts_used": 173,
+        "contracts_dropped": {
+          "no_trade_on_day": 427,
+          "not_out_of_the_money": 62,
+          "premium_below_0.05": 12,
+          "volume_below_10": 174
+        },
+        "expiry_points_missing": []
+      },
+      "synthetic": {
+        "atm_iv_30d": 0.2485,
+        "rr25_30d": 0.0124,
+        "put_skew_30d": 0.0146,
+        "put25_iv_30d": 0.2631,
+        "call25_iv_30d": 0.2507,
+        "contracts_used": 223,
+        "contracts_dropped": {
+          "not_out_of_the_money": 287,
+          "premium_below_0.05": 12,
+          "zero_bid": 52
+        },
+        "expiry_points_missing": []
+      },
+      "atm_gap_30d_synthetic_minus_real_vol_points": -10.74,
+      "term_structure": [
+        {
+          "days": 3,
+          "real_atm_iv": 0.3804,
+          "synthetic_atm_iv": 0.2488
+        },
+        {
+          "days": 10,
+          "real_atm_iv": 0.3901,
+          "synthetic_atm_iv": 0.2488
+        },
+        {
+          "days": 17,
+          "real_atm_iv": 0.3653,
+          "synthetic_atm_iv": 0.2488
+        },
+        {
+          "days": 23,
+          "real_atm_iv": 0.3595,
+          "synthetic_atm_iv": 0.2486
+        },
+        {
+          "days": 45,
+          "real_atm_iv": 0.3519,
+          "synthetic_atm_iv": 0.2485
+        },
+        {
+          "days": 80,
+          "real_atm_iv": 0.3708,
+          "synthetic_atm_iv": 0.2484
+        },
+        {
+          "days": 108,
+          "real_atm_iv": 0.3663,
+          "synthetic_atm_iv": 0.2487
+        }
+      ]
+    },
+    "COIN": {
+      "real": {
+        "atm_iv_30d": 0.726,
+        "rr25_30d": 0.0316,
+        "put_skew_30d": 0.0054,
+        "put25_iv_30d": 0.7315,
+        "call25_iv_30d": 0.6999,
+        "contracts_used": 213,
+        "contracts_dropped": {
+          "no_trade_on_day": 214,
+          "not_out_of_the_money": 100,
+          "premium_below_0.05": 19,
+          "volume_below_10": 122
+        },
+        "expiry_points_missing": []
+      },
+      "synthetic": {
+        "atm_iv_30d": 0.7249,
+        "rr25_30d": 0.0011,
+        "put_skew_30d": 0.015,
+        "put25_iv_30d": 0.7399,
+        "call25_iv_30d": 0.7388,
+        "contracts_used": 237,
+        "contracts_dropped": {
+          "not_out_of_the_money": 287,
+          "premium_below_0.05": 9,
+          "zero_bid": 41
+        },
+        "expiry_points_missing": [
+          {
+            "days": 108,
+            "call25": "no_contract_beyond_0.25_delta"
+          }
+        ]
+      },
+      "atm_gap_30d_synthetic_minus_real_vol_points": -0.11,
+      "term_structure": [
+        {
+          "days": 3,
+          "real_atm_iv": 0.8556,
+          "synthetic_atm_iv": 0.7249
+        },
+        {
+          "days": 10,
+          "real_atm_iv": 0.7624,
+          "synthetic_atm_iv": 0.7264
+        },
+        {
+          "days": 17,
+          "real_atm_iv": 0.7366,
+          "synthetic_atm_iv": 0.7246
+        },
+        {
+          "days": 23,
+          "real_atm_iv": 0.7553,
+          "synthetic_atm_iv": 0.7244
+        },
+        {
+          "days": 45,
+          "real_atm_iv": 0.6925,
+          "synthetic_atm_iv": 0.7254
+        },
+        {
+          "days": 80,
+          "real_atm_iv": 0.7527,
+          "synthetic_atm_iv": 0.7251
+        },
+        {
+          "days": 108,
+          "real_atm_iv": 0.723,
+          "synthetic_atm_iv": 0.7246
+        }
+      ]
+    },
+    "PLTR": {
+      "real": {
+        "atm_iv_30d": 0.4911,
+        "rr25_30d": 0.0388,
+        "put_skew_30d": 0.0241,
+        "put25_iv_30d": 0.5152,
+        "call25_iv_30d": 0.4763,
+        "contracts_used": 206,
+        "contracts_dropped": {
+          "no_trade_on_day": 276,
+          "not_out_of_the_money": 115,
+          "premium_below_0.05": 34,
+          "volume_below_10": 125
+        },
+        "expiry_points_missing": []
+      },
+      "synthetic": {
+        "atm_iv_30d": 0.6122,
+        "rr25_30d": 0.0038,
+        "put_skew_30d": 0.0139,
+        "put25_iv_30d": 0.6261,
+        "call25_iv_30d": 0.6223,
+        "contracts_used": 257,
+        "contracts_dropped": {
+          "not_out_of_the_money": 287,
+          "premium_below_0.05": 7,
+          "zero_bid": 23
+        },
+        "expiry_points_missing": [
+          {
+            "days": 80,
+            "call25": "no_contract_beyond_0.25_delta"
+          },
+          {
+            "days": 108,
+            "call25": "no_contract_beyond_0.25_delta"
+          }
+        ]
+      },
+      "atm_gap_30d_synthetic_minus_real_vol_points": 12.11,
+      "term_structure": [
+        {
+          "days": 3,
+          "real_atm_iv": 0.5854,
+          "synthetic_atm_iv": 0.6115
+        },
+        {
+          "days": 10,
+          "real_atm_iv": 0.5322,
+          "synthetic_atm_iv": 0.6131
+        },
+        {
+          "days": 17,
+          "real_atm_iv": 0.5081,
+          "synthetic_atm_iv": 0.6141
+        },
+        {
+          "days": 23,
+          "real_atm_iv": 0.4907,
+          "synthetic_atm_iv": 0.6123
+        },
+        {
+          "days": 45,
+          "real_atm_iv": 0.4915,
+          "synthetic_atm_iv": 0.6121
+        },
+        {
+          "days": 80,
+          "real_atm_iv": 0.5547,
+          "synthetic_atm_iv": 0.6116
+        },
+        {
+          "days": 108,
+          "real_atm_iv": 0.5564,
+          "synthetic_atm_iv": 0.6113
+        }
+      ]
+    }
+  }
+}
